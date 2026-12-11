@@ -94,6 +94,22 @@ namespace ZenGlass
             };
         }
 
+        public static Rect GetWorkAreaDip(Forms.Screen scr)
+        {
+            double scaleX = 1.0, scaleY = 1.0;
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    scaleX = g.DpiX / 96.0;
+                    scaleY = g.DpiY / 96.0;
+                }
+            }
+            catch { }
+            var wa = scr.WorkingArea;
+            return new Rect(wa.Left / scaleX, wa.Top / scaleY, wa.Width / scaleX, wa.Height / scaleY);
+        }
+
         public static string DetectNowPlaying(out string artist)
         {
             artist = "Windows Media";
@@ -150,10 +166,12 @@ namespace ZenGlass
         private bool _folded = false;
         private readonly Random _rng = new Random();
 
+        private Rect _workArea;
         public Action OnCycleWall;
 
-        public TopPillWindow()
+        public TopPillWindow(Rect workArea)
         {
+            _workArea = workArea;
             Title = "ZenGlass Pill";
             SizeToContent = SizeToContent.WidthAndHeight;
             WindowStyle = WindowStyle.None;
@@ -175,9 +193,8 @@ namespace ZenGlass
 
         private void CenterTop()
         {
-            var wa = SystemParameters.WorkArea;
-            Left = (wa.Width - ActualWidth) / 2.0 + wa.Left;
-            Top = wa.Top + 6;
+            Left = (_workArea.Width - ActualWidth) / 2.0 + _workArea.Left;
+            Top = _workArea.Top + 6;
         }
 
         private void BuildUi()
@@ -341,7 +358,7 @@ namespace ZenGlass
 
         public Action OnEventsChanged;
 
-        public CalendarWidgetWindow()
+        public CalendarWidgetWindow(Rect workArea)
         {
             Title = "ZenGlass Calendar";
             Width = 310;
@@ -359,9 +376,8 @@ namespace ZenGlass
             RenderWeek();
             RenderEvents();
 
-            var wa = SystemParameters.WorkArea;
-            Left = wa.Right - Width - 18;
-            Top = wa.Top + 56;
+            Left = workArea.Right - Width - 18;
+            Top = workArea.Top + 56;
 
             SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); };
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -369,6 +385,13 @@ namespace ZenGlass
                 if (e.OriginalSource is TextBox) return;
                 if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } }
             };
+        }
+
+        public void ReloadFromDisk()
+        {
+            LoadEvents();
+            RenderWeek();
+            RenderEvents();
         }
 
         public string GetNextTodayEventSummary()
@@ -662,7 +685,7 @@ namespace ZenGlass
         private TextBlock _trackText;
         private TextBlock _artistText;
 
-        public NowPlayingWindow()
+        public NowPlayingWindow(Rect workArea)
         {
             Title = "ZenGlass Now Playing";
             Width = 326;
@@ -676,9 +699,8 @@ namespace ZenGlass
             WindowStartupLocation = WindowStartupLocation.Manual;
 
             BuildUi();
-            var wa = SystemParameters.WorkArea;
-            Left = wa.Left + 18;
-            Top = wa.Bottom - 168;
+            Left = workArea.Left + 18;
+            Top = workArea.Bottom - 168;
 
             SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); };
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -844,26 +866,47 @@ namespace ZenGlass
 
             app.Startup += delegate
             {
-                var pill = new TopPillWindow();
-                var cal = new CalendarWidgetWindow();
-                var media = new NowPlayingWindow();
+                var pills = new List<TopPillWindow>();
+                var cals = new List<CalendarWidgetWindow>();
+                var medias = new List<NowPlayingWindow>();
 
-                string wallStyleFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\wall\wall_style.txt";
-                pill.OnCycleWall = delegate
+                foreach (var scr in Forms.Screen.AllScreens)
                 {
-                    int cur = 0;
-                    try { if (File.Exists(wallStyleFile)) int.TryParse(File.ReadAllText(wallStyleFile).Trim(), out cur); } catch { }
-                    try { File.WriteAllText(wallStyleFile, ((cur + 1) % 6).ToString()); } catch { }
-                };
+                    Rect wa = NativeUtil.GetWorkAreaDip(scr);
+                    pills.Add(new TopPillWindow(wa));
+                    cals.Add(new CalendarWidgetWindow(wa));
+                    medias.Add(new NowPlayingWindow(wa));
+                }
 
                 var tray = new Forms.NotifyIcon();
                 tray.Icon = SystemIcons.Application;
-                tray.Text = "ZenGlass — Widgets Liquid Glass";
+                tray.Text = "ZenGlass — Widgets Liquid Glass (Multi-Monitor)";
                 tray.Visible = true;
                 var menu = new Forms.ContextMenuStrip();
-                menu.Items.Add("Mostrar / Ocultar Píldora", null, delegate { app.Dispatcher.Invoke(delegate { if (pill.IsVisible) pill.Hide(); else pill.Show(); }); });
-                menu.Items.Add("Mostrar / Ocultar Calendario", null, delegate { app.Dispatcher.Invoke(delegate { if (cal.IsVisible) cal.Hide(); else cal.Show(); }); });
-                menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate { app.Dispatcher.Invoke(delegate { if (media.IsVisible) media.Hide(); else media.Show(); }); });
+                menu.Items.Add("Mostrar / Ocultar Píldoras", null, delegate
+                {
+                    app.Dispatcher.Invoke(delegate
+                    {
+                        bool anyVis = pills.Any(delegate(TopPillWindow w) { return w.IsVisible; });
+                        foreach (var w in pills) { if (anyVis) w.Hide(); else w.Show(); }
+                    });
+                });
+                menu.Items.Add("Mostrar / Ocultar Calendarios", null, delegate
+                {
+                    app.Dispatcher.Invoke(delegate
+                    {
+                        bool anyVis = cals.Any(delegate(CalendarWidgetWindow w) { return w.IsVisible; });
+                        foreach (var w in cals) { if (anyVis) w.Hide(); else w.Show(); }
+                    });
+                });
+                menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate
+                {
+                    app.Dispatcher.Invoke(delegate
+                    {
+                        bool anyVis = medias.Any(delegate(NowPlayingWindow w) { return w.IsVisible; });
+                        foreach (var w in medias) { if (anyVis) w.Hide(); else w.Show(); }
+                    });
+                });
                 menu.Items.Add(new Forms.ToolStripSeparator());
                 menu.Items.Add("Salir", null, delegate { tray.Visible = false; tray.Dispose(); app.Dispatcher.Invoke(delegate { app.Shutdown(); }); });
                 tray.ContextMenuStrip = menu;
@@ -873,20 +916,27 @@ namespace ZenGlass
                     string artist;
                     string track = NativeUtil.DetectNowPlaying(out artist);
                     bool playing = (track != "Sin reproducción");
-                    pill.UpdateDisplay(track, artist, cal.GetNextTodayEventSummary(), playing);
-                    media.UpdateTrack(track, artist);
+                    string nextEv = (cals.Count > 0) ? cals[0].GetNextTodayEventSummary() : "Sin eventos hoy";
+                    foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing);
+                    foreach (var m in medias) m.UpdateTrack(track, artist);
                 };
 
-                cal.OnEventsChanged = refreshAll;
+                Action syncCalendars = delegate
+                {
+                    foreach (var c in cals) c.ReloadFromDisk();
+                    refreshAll();
+                };
+
+                foreach (var c in cals) c.OnEventsChanged = syncCalendars;
                 refreshAll();
 
                 var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
                 timer.Tick += delegate { refreshAll(); };
                 timer.Start();
 
-                pill.Show();
-                cal.Show();
-                media.Show();
+                foreach (var p in pills) p.Show();
+                foreach (var c in cals) c.Show();
+                foreach (var m in medias) m.Show();
             };
 
             app.Run();

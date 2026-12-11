@@ -184,8 +184,10 @@ namespace ZenHUD
         private bool _collapsed = false;
         private bool _isClosingApp = false;
 
+        private Rect _workArea;
+        private int _monitorIndex = 0;
         private readonly string _hudDir = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud";
-        private readonly string _posFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_pos.txt";
+        private string _posFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_pos_0.txt";
         private readonly string _collapsedFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_collapsed.txt";
         private readonly string _tasksFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_tasks.txt";
         private readonly string _themeFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_theme.txt";
@@ -194,8 +196,12 @@ namespace ZenHUD
             Environment.GetFolderPath(Environment.SpecialFolder.Startup), "ZenHUD.lnk");
         private readonly CultureInfo _esCulture = new CultureInfo("es-ES");
 
-        public HudWindow()
+        public HudWindow(Rect workArea, int monitorIndex, bool createTray)
         {
+            _workArea = workArea;
+            _monitorIndex = monitorIndex;
+            _posFile = IOPath.Combine(_hudDir, "hud_pos_" + monitorIndex + ".txt");
+
             Title = "ZenHUD";
             Width = 304;
             SizeToContent = SizeToContent.Height;
@@ -214,7 +220,7 @@ namespace ZenHUD
             BuildUi();
             RenderTasks();
             InitCpuCounter();
-            SetupTrayIcon();
+            if (createTray) SetupTrayIcon();
             RestoreOrDefaultPosition();
 
             SourceInitialized += OnSourceInitialized;
@@ -1250,9 +1256,8 @@ namespace ZenHUD
 
         private void SetDefaultPosition()
         {
-            var wa = SystemParameters.WorkArea;
-            Left = wa.Left + 18;
-            Top = wa.Top + 56;
+            Left = _workArea.Left + 18;
+            Top = _workArea.Top + 56;
         }
 
         private void RestoreOrDefaultPosition()
@@ -1267,8 +1272,7 @@ namespace ZenHUD
                         double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x) &&
                         double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y))
                     {
-                        var wa = SystemParameters.WorkArea;
-                        if (x >= wa.Left - 50 && x <= wa.Right - 40 && y >= wa.Top - 20 && y <= wa.Bottom - 40)
+                        if (x >= _workArea.Left - 50 && x <= _workArea.Right - 40 && y >= _workArea.Top - 20 && y <= _workArea.Bottom - 40)
                         {
                             Left = x;
                             Top = y;
@@ -1558,8 +1562,16 @@ namespace ZenHUD
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             app.Startup += delegate
             {
-                var win = new HudWindow();
-                win.Show();
+                double sx = 1.0, sy = 1.0;
+                try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) { sx = g.DpiX / 96.0; sy = g.DpiY / 96.0; } } catch { }
+                var screens = Forms.Screen.AllScreens;
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    var waPx = screens[i].WorkingArea;
+                    var waDip = new Rect(waPx.Left / sx, waPx.Top / sy, waPx.Width / sx, waPx.Height / sy);
+                    var win = new HudWindow(waDip, i, i == 0);
+                    win.Show();
+                }
             };
             app.Run();
         }

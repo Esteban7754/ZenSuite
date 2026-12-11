@@ -377,6 +377,14 @@ namespace ZenSnap
             ShowToast(isTop ? "Ventana desfijada" : "Ventana fijada siempre encima");
         }
 
+        private Rect GetActiveScreenWorkArea()
+        {
+            double sx = 1.0, sy = 1.0;
+            try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) { sx = g.DpiX / 96.0; sy = g.DpiY / 96.0; } } catch { }
+            var waPx = Forms.Screen.FromPoint(Forms.Cursor.Position).WorkingArea;
+            return new Rect(waPx.Left / sx, waPx.Top / sy, waPx.Width / sx, waPx.Height / sy);
+        }
+
         private void ShowToast(string message)
         {
             string bg, border, text, muted, accent, sel;
@@ -390,7 +398,7 @@ namespace ZenSnap
                 Topmost = true, ShowInTaskbar = false, ShowActivated = false,
                 WindowStartupLocation = WindowStartupLocation.Manual
             };
-            var wa = SystemParameters.WorkArea;
+            var wa = GetActiveScreenWorkArea();
             toast.Left = (wa.Width - toast.Width) / 2 + wa.Left;
             toast.Top = wa.Bottom - 84;
 
@@ -451,7 +459,7 @@ namespace ZenSnap
             RefreshClipList();
             _lastShownUtc = DateTime.UtcNow;
 
-            var wa = SystemParameters.WorkArea;
+            var wa = GetActiveScreenWorkArea();
             Left = (wa.Width - Width) / 2 + wa.Left;
             Top = wa.Top + wa.Height * 0.22;
 

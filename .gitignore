@@ -11,7 +11,7 @@ wall/
 # Personal runtime state & logs
 *.log
 *.flag
-hud/hud_pos.txt
+hud/hud_pos*.txt
 hud/hud_tasks.txt
 hud/hud_theme.txt
 hud/hud_collapsed.txt

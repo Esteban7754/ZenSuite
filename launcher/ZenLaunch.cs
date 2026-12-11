@@ -837,9 +837,15 @@ namespace ZenLaunch
 
         private void PositionWindow()
         {
-            var workArea = SystemParameters.WorkArea;
-            Left = (workArea.Width - Width) / 2 + workArea.Left;
-            Top = workArea.Top + workArea.Height * 0.17;
+            double sx = 1.0, sy = 1.0;
+            try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) { sx = g.DpiX / 96.0; sy = g.DpiY / 96.0; } } catch { }
+            var waPx = Forms.Screen.FromPoint(Forms.Cursor.Position).WorkingArea;
+            double waLeft = waPx.Left / sx;
+            double waTop = waPx.Top / sy;
+            double waWidth = waPx.Width / sx;
+            double waHeight = waPx.Height / sy;
+            Left = (waWidth - Width) / 2.0 + waLeft;
+            Top = waTop + waHeight * 0.17;
         }
 
         public void ShowLauncher()
