@@ -14,32 +14,37 @@ if ((Test-Path $ompExe) -and (Test-Path $ompTheme)) {
     & $ompExe init pwsh --config $ompTheme | Invoke-Expression
 }
 
-# --- PSReadLine: colores limpios sobre cristal oscuro + historial inteligente ---
+# --- PSReadLine: autocompletado predictivo + colores + historial inteligente ---
 if (Get-Module -ListAvailable -Name PSReadLine) {
     Import-Module PSReadLine -ErrorAction SilentlyContinue
     Set-PSReadLineKeyHandler -Key UpArrow -Function HistorySearchBackward
     Set-PSReadLineKeyHandler -Key DownArrow -Function HistorySearchForward
     Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
     Set-PSReadLineKeyHandler -Key Ctrl+l -Function ClearScreen
+    Set-PSReadLineKeyHandler -Key F2 -Function SwitchPredictionView
 
     try {
         Set-PSReadLineOption -Colors @{
-            Command   = '#93C5FD'
-            Parameter = '#C4B5FD'
-            String    = '#6EE7B7'
-            Variable  = '#FDBA74'
-            Number    = '#FDE68A'
-            Operator  = '#5EEAD4'
-            Comment   = '#64748B'
-            Error     = '#FB7185'
-            Keyword   = '#F472B6'
-            Type      = '#7DD3FC'
+            Command             = '#93C5FD'
+            Parameter           = '#C4B5FD'
+            String              = '#6EE7B7'
+            Variable            = '#FDBA74'
+            Number              = '#FDE68A'
+            Operator            = '#5EEAD4'
+            Comment             = '#64748B'
+            Error               = '#FB7185'
+            Keyword             = '#F472B6'
+            Type                = '#7DD3FC'
+            InlinePrediction    = '#475569'
+            ListPrediction      = '#93C5FD'
+            ListPredictionSelected = '#1E293B'
         } -ErrorAction SilentlyContinue
     } catch {}
 
     try {
         Set-PSReadLineOption -PredictionSource History -ErrorAction Stop
         Set-PSReadLineOption -PredictionViewStyle InlineView -ErrorAction Stop
+        Set-PSReadLineOption -HistoryNoDuplicates -MaximumHistoryCount 4096 -ErrorAction SilentlyContinue
     } catch {}
 }
 
@@ -114,13 +119,13 @@ function sys {
     $totGb = [math]::Round(($disk.Used + $disk.Free) / 1GB, 0)
     $diskPct = [math]::Round((($totGb - $freeGb) / $totGb) * 100, 0)
 
-    # GPU full telemetry via nvidia-smi
+    # GPU full telemetry via nvidia-smi (including P-State)
     $gpuStr = "N/A"; $gpuBar = ""
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-        $g = (nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,clocks.gr --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        $g = (nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,clocks.gr,pstate --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
         if ($g) {
             $p = $g -split ','
-            if ($p.Count -ge 7) {
+            if ($p.Count -ge 8) {
                 $gName = $p[0].Trim() -replace 'NVIDIA GeForce ',''
                 $gUtil = [double]$p[1].Trim()
                 $gTemp = $p[2].Trim()
@@ -128,10 +133,34 @@ function sys {
                 $vTot  = [math]::Round(([double]$p[4].Trim()) / 1024, 1)
                 $gWatt = [math]::Round([double]$p[5].Trim(), 0)
                 $gClk  = $p[6].Trim()
+                $gPst  = $p[7].Trim()
                 $gpuBar = Format-ZenBar $gUtil $cyan
-                $gpuStr = "${gName} · ${gUtil}% · ${gTemp}°C · ${gWatt}W · ${gClk}MHz · ${vUsed}/${vTot} GB"
+                $gpuStr = "${gName} · ${gUtil}% · ${gTemp}°C · ${gWatt}W · ${gClk}MHz (${gPst}) · ${vUsed}/${vTot} GB"
             }
         }
+    }
+
+    # Geek stats: Power plan, WSL2, TCP listening ports, Top 3 RAM hogs
+    $planRaw = (powercfg /getactivescheme 2>$null)
+    $planName = if ($planRaw -match '\((.+)\)') { $Matches[1] } else { "Normal" }
+    $wslState = if (Get-Process -Name "vmmemWSL" -ErrorAction SilentlyContinue) { "${amber}WSL2 ON${rst}" } else { "${green}WSL2 OFF${rst}" }
+    $listenCount = 0
+    try { $listenCount = (Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue).Count } catch {}
+
+    $topProcs = (Get-Process | Group-Object ProcessName | ForEach-Object {
+        [PSCustomObject]@{
+            Name = $_.Name
+            MB   = [math]::Round((($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1MB), 0)
+        }
+    } | Sort-Object MB -Descending | Select-Object -First 3 | ForEach-Object {
+        "$($_.Name) ($($_.MB) MB)"
+    }) -join " · "
+
+    # Last 5 commands from persistent PSReadLine history
+    $histPath = (Get-PSReadLineOption -ErrorAction SilentlyContinue).HistorySavePath
+    $recentCmds = @()
+    if ($histPath -and (Test-Path $histPath)) {
+        $recentCmds = Get-Content $histPath -Tail 12 -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" -and $_.Trim() -ne "sys" } | Select-Object -Unique | Select-Object -Last 5
     }
 
     # Network IP + Ping to 1.1.1.1
@@ -163,22 +192,50 @@ function sys {
     }
 
     $procCount = (Get-Process).Count
+    $cores = "$($cpuObj.NumberOfCores)C/$($cpuObj.NumberOfLogicalProcessors)T"
     $cpuBar  = Format-ZenBar $cpuLoad $blue
     $ramBar  = Format-ZenBar $ramPct $purple
     $diskBar = Format-ZenBar $diskPct $green
 
     Write-Host ""
-    Write-Host ("  ${purple}${bold}$($env:USERNAME)${dim}@${blue}${bold}$($env:COMPUTERNAME)${rst}  ${dim}·  $($os.Caption -replace 'Microsoft ','') (Build $($os.BuildNumber))${rst}")
-    Write-Host ("  ${dim}─────────────────────────────────────────────────────────────────${rst}")
-    Write-Host ("  ${dim}CPU      ${rst}$cpuBar  ${blue}$cpuLoad%${rst}  ${dim}$cpuName${rst}")
+    Write-Host ("  ${purple}${bold}$($env:USERNAME)${dim}@${blue}${bold}$($env:COMPUTERNAME)${rst}  ${dim}·  $($os.Caption -replace 'Microsoft ','') (Build $($os.BuildNumber))  ·  $planName${rst}")
+    Write-Host ("  ${dim}─────────────────────────────────────────────────────────────────────────${rst}")
+    Write-Host ("  ${dim}CPU      ${rst}$cpuBar  ${blue}$cpuLoad%${rst}  ${dim}$cpuName ($cores)${rst}")
     Write-Host ("  ${dim}GPU      ${rst}$gpuBar  ${cyan}$gpuStr${rst}")
-    Write-Host ("  ${dim}RAM      ${rst}$ramBar  ${purple}$ramPct%${rst}  $usedRam / $totalRam GB")
-    Write-Host ("  ${dim}Disco C  ${rst}$diskBar  ${green}$diskPct%${rst}  $freeGb GB libres de $totGb GB")
-    Write-Host ("  ${dim}Red      ${rst}$localIp  ${dim}·${rst}  ping 1.1.1.1: ${amber}$pingMs${rst}  ${dim}·${rst}  $procCount procesos")
+    Write-Host ("  ${dim}RAM      ${rst}$ramBar  ${purple}$ramPct%${rst}  $usedRam / $totalRam GB ${dim}(DDR4 3000 MHz)${rst}")
+    Write-Host ("  ${dim}Disco C  ${rst}$diskBar  ${green}$diskPct%${rst}  $freeGb GB libres de $totGb GB ${dim}(NVMe SSD)${rst}")
+    Write-Host ("  ${dim}Red      ${rst}$localIp  ${dim}·${rst}  ping 1.1.1.1: ${amber}$pingMs${rst}  ${dim}·${rst}  $listenCount puertos TCP  ${dim}·${rst}  $wslState")
+    Write-Host ("  ${dim}Top RAM  ${rst}${pink}$topProcs${rst}  ${dim}($procCount procs)${rst}")
     Write-Host ("  ${dim}Uptime   ${rst}$upStr  ${dim}·${rst}  Estudio: ${green}$studyStr${rst}")
-    Write-Host ("  ${dim}Paleta   ${rst}${blue}● ${cyan}● ${green}● ${amber}● ${pink}● ${purple}● ${red}●${rst}")
+    if ($recentCmds.Count -gt 0) {
+        Write-Host ("  ${dim}Últimos  ${rst}${dim}" + ($recentCmds -join "  │  ") + "${rst}")
+    }
+    Write-Host ("  ${dim}Paleta   ${rst}${blue}● ${cyan}● ${green}● ${amber}● ${pink}● ${purple}● ${red}●${rst}   ${dim}(F2: lista autocompletar · hist: historial)${rst}")
     Write-Host ""
 }
+
+function hist {
+    param([string]$Filtro = "", [int]$Cantidad = 15)
+    $e = [char]27; $rst = "$e[0m"; $blue = "$e[38;2;147;197;253m"; $dim = "$e[38;2;100;116;139m"; $white = "$e[38;2;226;232;240m"
+    $histPath = (Get-PSReadLineOption -ErrorAction SilentlyContinue).HistorySavePath
+    if (-not $histPath -or -not (Test-Path $histPath)) {
+        Write-Host "  Sin historial guardado todavía." -ForegroundColor DarkGray
+        return
+    }
+    $lines = Get-Content $histPath -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" }
+    if ($Filtro) { $lines = $lines | Where-Object { $_ -like "*$Filtro*" } }
+    $recent = $lines | Select-Object -Last $Cantidad
+    Write-Host ""
+    Write-Host ("  ${blue}Últimos comandos${rst}" + $(if($Filtro){" ${dim}(filtro: $Filtro)${rst}"}else{""}))
+    Write-Host ("  ${dim}──────────────────────────────────────────────${rst}")
+    $idx = 1
+    foreach ($l in $recent) {
+        Write-Host ("  ${dim}{0,2}.${rst}  ${white}{1}${rst}" -f $idx, $l)
+        $idx++
+    }
+    Write-Host ""
+}
+Set-Alias -Name h -Value hist -ErrorAction SilentlyContinue
 
 function estudio {
     $e = [char]27
