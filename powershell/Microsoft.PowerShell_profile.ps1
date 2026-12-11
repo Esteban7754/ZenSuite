@@ -81,42 +81,144 @@ function ll {
     Write-Host ""
 }
 
+function Format-ZenBar {
+    param([double]$Percent, [string]$Color)
+    $e = [char]27; $rst = "$e[0m"; $dim = "$e[38;2;51;65;85m"
+    $pct = [math]::Max(0, [math]::Min(100, $Percent))
+    $filled = [int][math]::Round($pct / 10.0)
+    $empty = 10 - $filled
+    return "${Color}" + ("█" * $filled) + "${dim}" + ("░" * $empty) + "${rst}"
+}
+
 function sys {
     $e = [char]27
     $rst = "$e[0m"; $blue = "$e[38;2;147;197;253m"; $purple = "$e[38;2;196;181;253m"
-    $cyan = "$e[38;2;94;234;212m"; $green = "$e[38;2;110;231;183m"; $dim = "$e[38;2;100;116;139m"
+    $cyan = "$e[38;2;94;234;212m"; $green = "$e[38;2;110;231;183m"; $amber = "$e[38;2;253;230;138m"
+    $pink = "$e[38;2;244;114;182m"; $red = "$e[38;2;251;113;133m"; $dim = "$e[38;2;100;116;139m"
+    $bold = "$e[1m"
 
     $os = Get-CimInstance Win32_OperatingSystem
-    $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+    $cpuObj = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $cpuName = $cpuObj.Name.Trim() -replace '\s+with Radeon Graphics',''
+    $cpuLoad = if ($null -ne $cpuObj.LoadPercentage) { [double]$cpuObj.LoadPercentage } else { 0 }
+
     $totalRam = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
     $usedRam = [math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB, 1)
+    $ramPct = [math]::Round(($usedRam / $totalRam) * 100, 0)
+
     $uptime = (Get-Date) - $os.LastBootUpTime
     $upStr = "{0}h {1}m" -f [int]$uptime.TotalHours, $uptime.Minutes
+
     $disk = Get-PSDrive C
     $freeGb = [math]::Round($disk.Free / 1GB, 0)
     $totGb = [math]::Round(($disk.Used + $disk.Free) / 1GB, 0)
+    $diskPct = [math]::Round((($totGb - $freeGb) / $totGb) * 100, 0)
 
-    $gpuStr = "N/A"
+    # GPU full telemetry via nvidia-smi
+    $gpuStr = "N/A"; $gpuBar = ""
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-        $g = (nvidia-smi --query-gpu=name,temperature.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        $g = (nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,clocks.gr --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
         if ($g) {
             $p = $g -split ','
-            if ($p.Count -ge 4) {
-                $vUsed = [math]::Round(([double]$p[2].Trim()) / 1024, 1)
-                $vTot  = [math]::Round(([double]$p[3].Trim()) / 1024, 1)
-                $gpuStr = "{0} · {1}°C · {2} / {3} GB" -f ($p[0].Trim() -replace 'NVIDIA GeForce ',''), $p[1].Trim(), $vUsed, $vTot
+            if ($p.Count -ge 7) {
+                $gName = $p[0].Trim() -replace 'NVIDIA GeForce ',''
+                $gUtil = [double]$p[1].Trim()
+                $gTemp = $p[2].Trim()
+                $vUsed = [math]::Round(([double]$p[3].Trim()) / 1024, 1)
+                $vTot  = [math]::Round(([double]$p[4].Trim()) / 1024, 1)
+                $gWatt = [math]::Round([double]$p[5].Trim(), 0)
+                $gClk  = $p[6].Trim()
+                $gpuBar = Format-ZenBar $gUtil $cyan
+                $gpuStr = "${gName} · ${gUtil}% · ${gTemp}°C · ${gWatt}W · ${gClk}MHz · ${vUsed}/${vTot} GB"
             }
         }
     }
 
+    # Network IP + Ping to 1.1.1.1
+    $localIp = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "Ethernet*" -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+    if (-not $localIp) { $localIp = "N/A" }
+    $pingMs = "N/A"
+    try {
+        $ping = (New-Object System.Net.NetworkInformation.Ping).Send("1.1.1.1", 600)
+        if ($ping.Status -eq "Success") { $pingMs = "$($ping.RoundtripTime) ms" }
+    } catch {}
+
+    # Study hours from ZenGlass
+    $studyStr = "0h 00m hoy · 0h 00m semana"
+    $studyFile = "C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\study_log.txt"
+    if (Test-Path $studyFile) {
+        $map = @{}
+        Get-Content $studyFile | ForEach-Object {
+            $sp = $_ -split '\|'
+            if ($sp.Count -ge 2) { $map[$sp[0]] = [int]$sp[1] }
+        }
+        $todayKey = (Get-Date).ToString("yyyy-MM-dd")
+        $tSec = if ($map.ContainsKey($todayKey)) { $map[$todayKey] } else { 0 }
+        $wSec = 0
+        for ($i = 0; $i -lt 7; $i++) {
+            $k = (Get-Date).AddDays(-$i).ToString("yyyy-MM-dd")
+            if ($map.ContainsKey($k)) { $wSec += $map[$k] }
+        }
+        $studyStr = "{0}h {1:00}m hoy · {2}h {3:00}m semana" -f [int][math]::Floor($tSec/3600), [int][math]::Floor(($tSec%3600)/60), [int][math]::Floor($wSec/3600), [int][math]::Floor(($wSec%3600)/60)
+    }
+
+    $procCount = (Get-Process).Count
+    $cpuBar  = Format-ZenBar $cpuLoad $blue
+    $ramBar  = Format-ZenBar $ramPct $purple
+    $diskBar = Format-ZenBar $diskPct $green
+
     Write-Host ""
-    Write-Host ("  ${purple}$($env:USERNAME)${dim}@${blue}$($env:COMPUTERNAME)${rst}")
-    Write-Host ("  ${dim}OS      ${rst}$($os.Caption -replace 'Microsoft ','') (Build $($os.BuildNumber))")
-    Write-Host ("  ${dim}CPU     ${rst}$cpu")
-    Write-Host ("  ${dim}GPU     ${cyan}$gpuStr${rst}")
-    Write-Host ("  ${dim}RAM     ${green}$usedRam / $totalRam GB${rst}")
-    Write-Host ("  ${dim}Disco   ${rst}$freeGb GB libres de $totGb GB")
-    Write-Host ("  ${dim}Uptime  ${rst}$upStr")
+    Write-Host ("  ${purple}${bold}$($env:USERNAME)${dim}@${blue}${bold}$($env:COMPUTERNAME)${rst}  ${dim}·  $($os.Caption -replace 'Microsoft ','') (Build $($os.BuildNumber))${rst}")
+    Write-Host ("  ${dim}─────────────────────────────────────────────────────────────────${rst}")
+    Write-Host ("  ${dim}CPU      ${rst}$cpuBar  ${blue}$cpuLoad%${rst}  ${dim}$cpuName${rst}")
+    Write-Host ("  ${dim}GPU      ${rst}$gpuBar  ${cyan}$gpuStr${rst}")
+    Write-Host ("  ${dim}RAM      ${rst}$ramBar  ${purple}$ramPct%${rst}  $usedRam / $totalRam GB")
+    Write-Host ("  ${dim}Disco C  ${rst}$diskBar  ${green}$diskPct%${rst}  $freeGb GB libres de $totGb GB")
+    Write-Host ("  ${dim}Red      ${rst}$localIp  ${dim}·${rst}  ping 1.1.1.1: ${amber}$pingMs${rst}  ${dim}·${rst}  $procCount procesos")
+    Write-Host ("  ${dim}Uptime   ${rst}$upStr  ${dim}·${rst}  Estudio: ${green}$studyStr${rst}")
+    Write-Host ("  ${dim}Paleta   ${rst}${blue}● ${cyan}● ${green}● ${amber}● ${pink}● ${purple}● ${red}●${rst}")
+    Write-Host ""
+}
+
+function estudio {
+    $e = [char]27
+    $rst = "$e[0m"; $green = "$e[38;2;110;231;183m"; $blue = "$e[38;2;147;197;253m"
+    $purple = "$e[38;2;196;181;253m"; $dim = "$e[38;2;100;116;139m"; $bold = "$e[1m"
+
+    $studyFile = "C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\study_log.txt"
+    $map = @{}
+    if (Test-Path $studyFile) {
+        Get-Content $studyFile | ForEach-Object {
+            $sp = $_ -split '\|'
+            if ($sp.Count -ge 2) { $map[$sp[0]] = [int]$sp[1] }
+        }
+    }
+
+    $wSec = 0; $mSec = 0; $maxDay = 3600
+    for ($i = 0; $i -lt 30; $i++) {
+        $k = (Get-Date).AddDays(-$i).ToString("yyyy-MM-dd")
+        $s = if ($map.ContainsKey($k)) { $map[$k] } else { 0 }
+        $mSec += $s
+        if ($i -lt 7) {
+            $wSec += $s
+            if ($s -gt $maxDay) { $maxDay = $s }
+        }
+    }
+
+    Write-Host ""
+    Write-Host ("  ${green}${bold}Estadisticas de Estudio (ZenGlass)${rst}  ${dim}·  Semana: {0}h {1:00}m  ·  Mes: {2}h {3:00}m${rst}" -f [int][math]::Floor($wSec/3600), [int][math]::Floor(($wSec%3600)/60), [int][math]::Floor($mSec/3600), [int][math]::Floor(($mSec%3600)/60))
+    Write-Host ("  ${dim}───────────────────────────────────────────────────────${rst}")
+    for ($i = 6; $i -ge 0; $i--) {
+        $d = (Get-Date).AddDays(-$i)
+        $k = $d.ToString("yyyy-MM-dd")
+        $s = if ($map.ContainsKey($k)) { $map[$k] } else { 0 }
+        $pct = [math]::Min(100, ($s / $maxDay) * 100)
+        $bar = Format-ZenBar $pct $green
+        $dayLbl = $d.ToString("ddd dd")
+        $tFmt = "{0}h {1:00}m" -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%3600)/60)
+        $hi = if ($i -eq 0) { $blue } else { $dim }
+        Write-Host ("  ${hi}{0,-8}${rst} $bar  ${purple}{1}${rst}" -f $dayLbl, $tFmt)
+    }
     Write-Host ""
 }
 
