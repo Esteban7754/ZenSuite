@@ -472,6 +472,8 @@ namespace ZenGlass
         private Border _studyBtnBorder;
         private Border _studyDot;
         private TextBlock _studyText;
+        private StackPanel _compactStudyRow;
+        private TextBlock _compactStudyText;
         private TextBlock _studySummaryText;
         private Border[] _eqBars = new Border[4];
         private StackPanel _contentRow;
@@ -681,6 +683,40 @@ namespace ZenGlass
             };
             mainRow.Children.Add(_clockText);
 
+            // Compact green study indicator shown ONLY when folded + clocked in
+            _compactStudyRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0),
+                Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand,
+                ToolTip = "Estudiando (clic para pausar)"
+            };
+            _compactStudyRow.Children.Add(new Border
+            {
+                Width = 6, Height = 6, CornerRadius = new CornerRadius(3),
+                Background = NativeUtil.B("#34D399"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0)
+            });
+            _compactStudyText = new TextBlock
+            {
+                Text = "00:00:00",
+                Foreground = NativeUtil.B("#34D399"),
+                FontFamily = new System.Windows.Media.FontFamily("Cascadia Code"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _compactStudyRow.Children.Add(_compactStudyText);
+            _compactStudyRow.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (OnToggleStudy != null) OnToggleStudy();
+            };
+            mainRow.Children.Add(_compactStudyRow);
+
             _foldBtn = new Button
             {
                 Content = "▴",
@@ -697,7 +733,8 @@ namespace ZenGlass
                 _contentRow.Visibility = _folded ? Visibility.Collapsed : Visibility.Visible;
                 if (_folded && _notifDrawer != null) _notifDrawer.Visibility = Visibility.Collapsed;
                 _clockText.FontSize = _folded ? 18.0 : 12.5;
-                _clockText.Margin = _folded ? new Thickness(4, 0, 10, 0) : new Thickness(0, 0, 8, 0);
+                _clockText.Margin = _folded ? new Thickness(4, 0, 8, 0) : new Thickness(0, 0, 8, 0);
+                if (!_folded && _compactStudyRow != null) _compactStudyRow.Visibility = Visibility.Collapsed;
                 _foldBtn.Content = _folded ? "▾" : "▴";
             };
             mainRow.Children.Add(_foldBtn);
@@ -861,6 +898,18 @@ namespace ZenGlass
                     _studyBtnBorder.Background = NativeUtil.B("#1EFFFFFF");
                     _studyText.Text = (todaySec > 0) ? StudyTracker.FormatShort(todaySec) : "Fichar";
                     _studyText.Foreground = NativeUtil.B("#CBD5E1");
+                }
+                if (_compactStudyRow != null && _compactStudyText != null)
+                {
+                    if (_folded && study.IsRunning)
+                    {
+                        _compactStudyText.Text = StudyTracker.FormatLive(todaySec);
+                        _compactStudyRow.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        _compactStudyRow.Visibility = Visibility.Collapsed;
+                    }
                 }
                 if (_studySummaryText != null)
                 {
