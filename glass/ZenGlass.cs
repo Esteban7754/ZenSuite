@@ -28,11 +28,24 @@ namespace ZenGlass
         public string Title;
     }
 
+    public class StudySession
+    {
+        public string DateKey;
+        public string StartTime;
+        public string EndTime;
+        public int Seconds;
+    }
+
     public class StudyTracker
     {
         private readonly string _logFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\study_log.txt";
+        private readonly string _sessionsFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\study_sessions.txt";
         private Dictionary<string, int> _dailySeconds = new Dictionary<string, int>();
+        private List<StudySession> _sessions = new List<StudySession>();
         private DateTime _sessionStartUtc = DateTime.MinValue;
+        private DateTime _sessionStartLocal = DateTime.MinValue;
+        private DateTime _blockStartLocal = DateTime.MinValue;
+        private int _blockAccumSeconds = 0;
         public bool IsRunning { get; private set; }
 
         public StudyTracker()
@@ -46,13 +59,29 @@ namespace ZenGlass
         {
             if (IsRunning)
             {
-                CommitRunningSession();
+                int added = CommitRunningSession();
+                int totalBlock = _blockAccumSeconds + added;
+                if (totalBlock >= 30)
+                {
+                    _sessions.Insert(0, new StudySession
+                    {
+                        DateKey = TodayKey(),
+                        StartTime = _blockStartLocal.ToString("HH:mm"),
+                        EndTime = DateTime.Now.ToString("HH:mm"),
+                        Seconds = totalBlock
+                    });
+                    SaveSessions();
+                }
+                _blockAccumSeconds = 0;
                 IsRunning = false;
                 Save();
             }
             else
             {
                 _sessionStartUtc = DateTime.UtcNow;
+                _sessionStartLocal = DateTime.Now;
+                _blockStartLocal = _sessionStartLocal;
+                _blockAccumSeconds = 0;
                 IsRunning = true;
             }
         }
@@ -60,7 +89,8 @@ namespace ZenGlass
         public void FlushIfRunning()
         {
             if (!IsRunning) return;
-            CommitRunningSession();
+            int added = CommitRunningSession();
+            _blockAccumSeconds += added;
             _sessionStartUtc = DateTime.UtcNow;
             Save();
         }
@@ -68,18 +98,28 @@ namespace ZenGlass
         public void ResetToday()
         {
             IsRunning = false;
+            _blockAccumSeconds = 0;
             _dailySeconds[TodayKey()] = 0;
             Save();
         }
 
-        private void CommitRunningSession()
+        private int CommitRunningSession()
         {
-            if (!IsRunning) return;
+            if (!IsRunning) return 0;
             int elapsed = (int)Math.Max(0, (DateTime.UtcNow - _sessionStartUtc).TotalSeconds);
             string k = TodayKey();
             int prev;
             _dailySeconds.TryGetValue(k, out prev);
             _dailySeconds[k] = prev + elapsed;
+            return elapsed;
+        }
+
+        public int GetSecondsForDate(DateTime date)
+        {
+            string k = date.ToString("yyyy-MM-dd");
+            if (date.Date == DateTime.Today) return GetTodaySeconds();
+            int s;
+            return _dailySeconds.TryGetValue(k, out s) ? s : 0;
         }
 
         public int GetTodaySeconds()
@@ -94,21 +134,33 @@ namespace ZenGlass
             return saved;
         }
 
-        public int GetWeekSeconds()
+        public int GetRangeSeconds(int days)
         {
             int total = 0;
             DateTime today = DateTime.Today;
-            for (int i = 0; i < 7; i++)
-            {
-                string k = today.AddDays(-i).ToString("yyyy-MM-dd");
-                if (i == 0) total += GetTodaySeconds();
-                else
-                {
-                    int s;
-                    if (_dailySeconds.TryGetValue(k, out s)) total += s;
-                }
-            }
+            for (int i = 0; i < days; i++) total += GetSecondsForDate(today.AddDays(-i));
             return total;
+        }
+
+        public int GetWeekSeconds() { return GetRangeSeconds(7); }
+        public int GetMonthSeconds() { return GetRangeSeconds(30); }
+
+        public int GetStreakDays()
+        {
+            int streak = 0;
+            DateTime d = DateTime.Today;
+            if (GetSecondsForDate(d) < 60) d = d.AddDays(-1);
+            while (GetSecondsForDate(d) >= 60 && streak < 365)
+            {
+                streak++;
+                d = d.AddDays(-1);
+            }
+            return streak;
+        }
+
+        public List<StudySession> GetRecentSessions(int max)
+        {
+            return _sessions.Take(max).ToList();
         }
 
         public static string FormatShort(int totalSec)
@@ -129,6 +181,7 @@ namespace ZenGlass
         private void Load()
         {
             _dailySeconds.Clear();
+            _sessions.Clear();
             try
             {
                 if (File.Exists(_logFile))
@@ -140,6 +193,18 @@ namespace ZenGlass
                         if (p.Length >= 2 && int.TryParse(p[1], out sec)) _dailySeconds[p[0]] = sec;
                     }
                 }
+                if (File.Exists(_sessionsFile))
+                {
+                    foreach (var line in File.ReadAllLines(_sessionsFile))
+                    {
+                        var p = line.Split('|');
+                        int sec;
+                        if (p.Length >= 4 && int.TryParse(p[3], out sec))
+                        {
+                            _sessions.Add(new StudySession { DateKey = p[0], StartTime = p[1], EndTime = p[2], Seconds = sec });
+                        }
+                    }
+                }
             }
             catch { }
         }
@@ -149,12 +214,116 @@ namespace ZenGlass
             try
             {
                 var lines = _dailySeconds.OrderByDescending(delegate(KeyValuePair<string, int> kv) { return kv.Key; })
-                    .Take(60)
+                    .Take(120)
                     .Select(delegate(KeyValuePair<string, int> kv) { return kv.Key + "|" + kv.Value; })
                     .ToArray();
                 File.WriteAllLines(_logFile, lines);
             }
             catch { }
+        }
+
+        private void SaveSessions()
+        {
+            try
+            {
+                var lines = _sessions.Take(200)
+                    .Select(delegate(StudySession s) { return s.DateKey + "|" + s.StartTime + "|" + s.EndTime + "|" + s.Seconds; })
+                    .ToArray();
+                File.WriteAllLines(_sessionsFile, lines);
+            }
+            catch { }
+        }
+    }
+
+    public static class FocusGuard
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        private static DateTime _lastTabCloseUtc = DateTime.MinValue;
+
+        private static readonly string[] _blockedGames = new string[]
+        {
+            "League of Legends", "LeagueClient", "LeagueClientUx",
+            "RiotClientServices", "RiotClientUx", "VALORANT-Win64-Shipping",
+            "Blitz", "steam", "steamwebhelper", "EpicGamesLauncher",
+            "cs2", "GTA5", "eldenring", "Cyberpunk2077",
+            "FortniteClient-Win64-Shipping", "RocketLeague", "r5apex",
+            "Overwatch", "Minecraft.Windows", "baldursgate3", "helldivers2"
+        };
+
+        private static readonly string[] _browsers = new string[]
+        {
+            "brave", "chrome", "msedge", "firefox", "opera"
+        };
+
+        // Blocked entertainment/social site title markers (YouTube is explicitly ALLOWED!)
+        private static readonly string[] _blockedSitePatterns = new string[]
+        {
+            " / x", "on x:", "twitter", "instagram", "tiktok", "twitch",
+            "reddit", "netflix", "disney+", "prime video", "kick.com",
+            "9gag", "facebook", "threads", "marca.com", "as.com"
+        };
+
+        public static string Enforce()
+        {
+            // 1. Block games & game launchers
+            foreach (var g in _blockedGames)
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(g);
+                    if (procs.Length > 0)
+                    {
+                        foreach (var p in procs) { try { p.Kill(); } catch { } }
+                        return "🛡 Juego bloqueado en Estudio: " + g;
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Block entertainment tabs in browsers (allowing YouTube / YouTube Music)
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero && (DateTime.UtcNow - _lastTabCloseUtc).TotalMilliseconds > 1200)
+                {
+                    uint pid;
+                    GetWindowThreadProcessId(fg, out pid);
+                    string pName = "";
+                    try { pName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
+
+                    if (_browsers.Contains(pName))
+                    {
+                        var sb = new System.Text.StringBuilder(512);
+                        GetWindowText(fg, sb, sb.Capacity);
+                        string title = sb.ToString();
+                        string lower = title.ToLowerInvariant();
+
+                        // Always allow YouTube / YouTube Music
+                        if (lower.Contains("youtube")) return null;
+
+                        foreach (var pat in _blockedSitePatterns)
+                        {
+                            if (lower.Contains(pat))
+                            {
+                                _lastTabCloseUtc = DateTime.UtcNow;
+                                Forms.SendKeys.SendWait("^w");
+                                return "🛡 Pestaña bloqueada en Estudio: " + pat.Trim();
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return null;
         }
     }
 
@@ -317,6 +486,7 @@ namespace ZenGlass
         public Action OnCycleWall;
         public Action OnToggleStudy;
         public Action OnResetStudy;
+        public Action OnOpenStats;
 
         public TopPillWindow(Rect workArea)
         {
@@ -613,6 +783,20 @@ namespace ZenGlass
             };
             toggleStudyBtn.Click += delegate { if (OnToggleStudy != null) OnToggleStudy(); };
 
+            var statsStudyBtn = new Button
+            {
+                Content = "📊",
+                ToolTip = "Ver estadísticas, gráfico mensual e historial",
+                Foreground = NativeUtil.B("#93C5FD"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 11,
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(4, 0, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            statsStudyBtn.Click += delegate { if (OnOpenStats != null) OnOpenStats(); };
+
             var resetStudyBtn = new Button
             {
                 Content = "↺",
@@ -628,6 +812,7 @@ namespace ZenGlass
             resetStudyBtn.Click += delegate { if (OnResetStudy != null) OnResetStudy(); };
 
             studyBtns.Children.Add(toggleStudyBtn);
+            studyBtns.Children.Add(statsStudyBtn);
             studyBtns.Children.Add(resetStudyBtn);
             Grid.SetColumn(studyBtns, 1);
             studyFoot.Children.Add(studyBtns);
@@ -679,7 +864,9 @@ namespace ZenGlass
                 }
                 if (_studySummaryText != null)
                 {
-                    _studySummaryText.Text = "📚 Hoy: " + StudyTracker.FormatShort(todaySec) + " · Semana: " + StudyTracker.FormatShort(weekSec);
+                    int monthSec = study.GetMonthSeconds();
+                    string shield = study.IsRunning ? " · 🛡 Bloqueo ON" : "";
+                    _studySummaryText.Text = "📚 Hoy: " + StudyTracker.FormatShort(todaySec) + " · Sem: " + StudyTracker.FormatShort(weekSec) + " · Mes: " + StudyTracker.FormatShort(monthSec) + shield;
                 }
             }
 
@@ -1248,6 +1435,343 @@ namespace ZenGlass
         }
     }
 
+    // 4. STUDY STATS & BAR CHART WINDOW (DAILY / WEEKLY / MONTHLY + HISTORY)
+    public class StudyStatsWindow : Window
+    {
+        private readonly StudyTracker _study;
+        private readonly CultureInfo _es = new CultureInfo("es-ES");
+        private int _chartDays = 7;
+        private TextBlock _todayVal;
+        private TextBlock _weekVal;
+        private TextBlock _monthVal;
+        private TextBlock _streakVal;
+        private Grid _chartGrid;
+        private TextBlock _chartSub;
+        private StackPanel _historyPanel;
+        private Button _btn7d;
+        private Button _btn30d;
+
+        public StudyStatsWindow(StudyTracker study)
+        {
+            _study = study;
+            Title = "ZenGlass — Estadísticas de Estudio";
+            Width = 560;
+            SizeToContent = SizeToContent.Height;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+            BuildUi();
+            RefreshData();
+
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } }
+            };
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape) { Hide(); e.Handled = true; }
+            };
+        }
+
+        private void BuildUi()
+        {
+            var card = NativeUtil.MakeLiquidGlassCard(18, new Thickness(20, 16, 20, 18));
+            var root = new StackPanel();
+
+            // Header
+            var head = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleStack = new StackPanel();
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = "📊 Horas efectivas de estudio y trabajo",
+                Foreground = NativeUtil.B("#FFFFFF"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 16,
+                FontWeight = FontWeights.Bold
+            });
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = "Acumulado diario, semanal y mensual · Focus Guard bloquea juegos y redes (YouTube permitido)",
+                Foreground = NativeUtil.B("#94A3B8"),
+                FontSize = 10.8
+            });
+            Grid.SetColumn(titleStack, 0);
+            head.Children.Add(titleStack);
+
+            var closeBtn = new Button
+            {
+                Content = "✕",
+                Foreground = NativeUtil.B("#CBD5E1"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                Width = 26, Height = 26,
+                Cursor = Cursors.Hand
+            };
+            closeBtn.Click += delegate { Hide(); };
+            Grid.SetColumn(closeBtn, 1);
+            head.Children.Add(closeBtn);
+            root.Children.Add(head);
+
+            // 4 KPI Cards
+            var kpiGrid = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            for (int i = 0; i < 4; i++) kpiGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            kpiGrid.Children.Add(MakeKpiCard("HOY", "#34D399", 0, out _todayVal));
+            kpiGrid.Children.Add(MakeKpiCard("SEMANA (7D)", "#60A5FA", 1, out _weekVal));
+            kpiGrid.Children.Add(MakeKpiCard("MES (30D)", "#C084FC", 2, out _monthVal));
+            kpiGrid.Children.Add(MakeKpiCard("RACHA", "#FB923C", 3, out _streakVal));
+            root.Children.Add(kpiGrid);
+
+            // Chart Header & Toggle
+            var chartCard = new Border
+            {
+                Background = NativeUtil.B("#16FFFFFF"),
+                BorderBrush = NativeUtil.B("#24FFFFFF"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 10, 14, 12),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            var chartStack = new StackPanel();
+
+            var cHead = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            cHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            cHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _chartSub = new TextBlock
+            {
+                Text = "Gráfico últimos 7 días",
+                Foreground = NativeUtil.B("#CBD5E1"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_chartSub, 0);
+            cHead.Children.Add(_chartSub);
+
+            var togglePanel = new StackPanel { Orientation = Orientation.Horizontal };
+            _btn7d = MakeTabBtn("7 días", true);
+            _btn7d.Click += delegate { _chartDays = 7; RefreshData(); };
+            _btn30d = MakeTabBtn("30 días", false);
+            _btn30d.Margin = new Thickness(6, 0, 0, 0);
+            _btn30d.Click += delegate { _chartDays = 30; RefreshData(); };
+            togglePanel.Children.Add(_btn7d);
+            togglePanel.Children.Add(_btn30d);
+            Grid.SetColumn(togglePanel, 1);
+            cHead.Children.Add(togglePanel);
+            chartStack.Children.Add(cHead);
+
+            _chartGrid = new Grid { Height = 130 };
+            chartStack.Children.Add(_chartGrid);
+            chartCard.Child = chartStack;
+            root.Children.Add(chartCard);
+
+            // Recent Sessions History
+            root.Children.Add(new TextBlock
+            {
+                Text = "HISTORIAL DE SESIONES RECIENTES",
+                Foreground = NativeUtil.B("#94A3B8"),
+                FontSize = 10,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(2, 0, 0, 6)
+            });
+
+            _historyPanel = new StackPanel();
+            root.Children.Add(_historyPanel);
+
+            card.Child = root;
+            Content = card;
+        }
+
+        private Border MakeKpiCard(string label, string colorHex, int col, out TextBlock valBlock)
+        {
+            valBlock = new TextBlock
+            {
+                Text = "0h 00m",
+                Foreground = NativeUtil.B(colorHex),
+                FontFamily = new System.Windows.Media.FontFamily("Cascadia Code"),
+                FontSize = 17,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            var b = new Border
+            {
+                Background = NativeUtil.B("#18FFFFFF"),
+                BorderBrush = NativeUtil.B("#24FFFFFF"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(11),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(col == 0 ? 0 : 4, 0, col == 3 ? 0 : 4, 0),
+                Child = new StackPanel
+                {
+                    Children =
+                    {
+                        new TextBlock { Text = label, Foreground = NativeUtil.B("#94A3B8"), FontSize = 9.5, FontWeight = FontWeights.Bold },
+                        valBlock
+                    }
+                }
+            };
+            Grid.SetColumn(b, col);
+            return b;
+        }
+
+        private Button MakeTabBtn(string txt, bool active)
+        {
+            return new Button
+            {
+                Content = txt,
+                Foreground = active ? NativeUtil.B("#0F172A") : NativeUtil.B("#CBD5E1"),
+                Background = active ? NativeUtil.B("#93C5FD") : NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Padding = new Thickness(9, 3, 9, 3),
+                Cursor = Cursors.Hand
+            };
+        }
+
+        public void RefreshData()
+        {
+            _todayVal.Text = StudyTracker.FormatShort(_study.GetTodaySeconds());
+            _weekVal.Text = StudyTracker.FormatShort(_study.GetWeekSeconds());
+            _monthVal.Text = StudyTracker.FormatShort(_study.GetMonthSeconds());
+            int streak = _study.GetStreakDays();
+            _streakVal.Text = streak + (streak == 1 ? " día" : " días");
+
+            _btn7d.Background = (_chartDays == 7) ? NativeUtil.B("#93C5FD") : NativeUtil.B("#1EFFFFFF");
+            _btn7d.Foreground = (_chartDays == 7) ? NativeUtil.B("#0F172A") : NativeUtil.B("#CBD5E1");
+            _btn30d.Background = (_chartDays == 30) ? NativeUtil.B("#93C5FD") : NativeUtil.B("#1EFFFFFF");
+            _btn30d.Foreground = (_chartDays == 30) ? NativeUtil.B("#0F172A") : NativeUtil.B("#CBD5E1");
+            _chartSub.Text = (_chartDays == 7) ? "Gráfico últimos 7 días (horas)" : "Gráfico últimos 30 días (horas)";
+
+            // Render Bar Chart
+            _chartGrid.Children.Clear();
+            _chartGrid.ColumnDefinitions.Clear();
+
+            var vals = new List<Tuple<DateTime, int>>();
+            int maxSec = 3600; // at least 1h scale
+            for (int i = _chartDays - 1; i >= 0; i--)
+            {
+                DateTime d = DateTime.Today.AddDays(-i);
+                int sec = _study.GetSecondsForDate(d);
+                if (sec > maxSec) maxSec = sec;
+                vals.Add(Tuple.Create(d, sec));
+            }
+
+            var barGrad = new LinearGradientBrush(NativeUtil.C("#34D399"), NativeUtil.C("#60A5FA"), 90);
+            for (int i = 0; i < vals.Count; i++)
+            {
+                _chartGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var item = vals[i];
+                double frac = (double)item.Item2 / maxSec;
+                double barH = Math.Max(item.Item2 > 0 ? 6.0 : 2.0, frac * 92.0);
+
+                var colStack = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    ToolTip = item.Item1.ToString("ddd d MMM", _es) + ": " + StudyTracker.FormatShort(item.Item2)
+                };
+
+                if (_chartDays == 7 && item.Item2 > 0)
+                {
+                    colStack.Children.Add(new TextBlock
+                    {
+                        Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}h", item.Item2 / 3600.0),
+                        Foreground = NativeUtil.B("#94A3B8"),
+                        FontSize = 9.5,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(0, 0, 0, 3)
+                    });
+                }
+
+                colStack.Children.Add(new Border
+                {
+                    Width = (_chartDays == 7) ? 26 : 8,
+                    Height = barH,
+                    CornerRadius = new CornerRadius(4, 4, 2, 2),
+                    Background = (item.Item2 > 0) ? (System.Windows.Media.Brush)barGrad : NativeUtil.B("#24FFFFFF")
+                });
+
+                string lbl = (_chartDays == 7)
+                    ? item.Item1.ToString("ddd", _es).Substring(0, 2).ToUpper()
+                    : ((i % 5 == 0 || i == vals.Count - 1) ? item.Item1.Day.ToString() : "");
+
+                colStack.Children.Add(new TextBlock
+                {
+                    Text = lbl,
+                    Foreground = (item.Item1.Date == DateTime.Today) ? NativeUtil.B("#FFFFFF") : NativeUtil.B("#64748B"),
+                    FontSize = 9.5,
+                    FontWeight = (item.Item1.Date == DateTime.Today) ? FontWeights.Bold : FontWeights.Normal,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 4, 0, 0)
+                });
+
+                Grid.SetColumn(colStack, i);
+                _chartGrid.Children.Add(colStack);
+            }
+
+            // Render Recent Sessions
+            _historyPanel.Children.Clear();
+            var rec = _study.GetRecentSessions(6);
+            if (rec.Count == 0)
+            {
+                _historyPanel.Children.Add(new TextBlock
+                {
+                    Text = "Aún no hay bloques guardados · Pulsa Fichar y al pausar (>30s) aparecerá aquí.",
+                    Foreground = NativeUtil.B("#64748B"),
+                    FontSize = 11.2,
+                    Margin = new Thickness(2, 2, 0, 0)
+                });
+            }
+            else
+            {
+                foreach (var s in rec)
+                {
+                    var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    row.Children.Add(new TextBlock
+                    {
+                        Text = s.DateKey + "   ·   " + s.StartTime + " – " + s.EndTime,
+                        Foreground = NativeUtil.B("#CBD5E1"),
+                        FontFamily = new System.Windows.Media.FontFamily("Cascadia Code"),
+                        FontSize = 11
+                    });
+
+                    var dur = new TextBlock
+                    {
+                        Text = StudyTracker.FormatShort(s.Seconds),
+                        Foreground = NativeUtil.B("#34D399"),
+                        FontFamily = new System.Windows.Media.FontFamily("Cascadia Code"),
+                        FontSize = 11,
+                        FontWeight = FontWeights.Bold
+                    };
+                    Grid.SetColumn(dur, 1);
+                    row.Children.Add(dur);
+
+                    _historyPanel.Children.Add(new Border
+                    {
+                        Background = NativeUtil.B("#14FFFFFF"),
+                        CornerRadius = new CornerRadius(7),
+                        Padding = new Thickness(10, 5, 10, 5),
+                        Margin = new Thickness(0, 2, 0, 2),
+                        Child = row
+                    });
+                }
+            }
+        }
+    }
+
     public static class Program
     {
         private static Mutex _mutex;
@@ -1266,7 +1790,17 @@ namespace ZenGlass
             {
                 // Study clock-in tracker shared across all screens
                 var study = new StudyTracker();
+                var statsWin = new StudyStatsWindow(study);
                 int tickCount = 0;
+                string lastBlockAlert = "";
+                DateTime lastBlockAlertUtc = DateTime.MinValue;
+
+                Action openStats = delegate
+                {
+                    statsWin.RefreshData();
+                    statsWin.Show();
+                    statsWin.Activate();
+                };
 
                 // Top pill appears ALWAYS ON TOP on ALL monitors
                 var pills = new List<TopPillWindow>();
@@ -1286,6 +1820,7 @@ namespace ZenGlass
                 tray.Visible = true;
                 var menu = new Forms.ContextMenuStrip();
                 menu.Items.Add("Fichar / Pausar estudio", null, delegate { app.Dispatcher.Invoke(delegate { study.Toggle(); }); });
+                menu.Items.Add("Estadísticas e historial de estudio", null, delegate { app.Dispatcher.Invoke(openStats); });
                 menu.Items.Add(new Forms.ToolStripSeparator());
                 menu.Items.Add("Mostrar / Ocultar Píldoras", null, delegate
                 {
@@ -1314,12 +1849,31 @@ namespace ZenGlass
                     tickCount++;
                     if (tickCount % 30 == 0) study.FlushIfRunning();
 
+                    // Focus Guard: block games & entertainment tabs while clocked in (YouTube allowed)
+                    if (study.IsRunning)
+                    {
+                        string blocked = FocusGuard.Enforce();
+                        if (!string.IsNullOrEmpty(blocked))
+                        {
+                            lastBlockAlert = blocked;
+                            lastBlockAlertUtc = DateTime.UtcNow;
+                        }
+                    }
+
                     string artist;
                     string track = NativeUtil.DetectNowPlaying(out artist);
                     bool playing = (track != "Sin reproducción");
                     string nextEv = cal.GetNextTodayEventSummary();
 
                     var notifs = cal.GetTodayNotifications();
+                    if (!string.IsNullOrEmpty(lastBlockAlert) && (DateTime.UtcNow - lastBlockAlertUtc).TotalSeconds < 20)
+                    {
+                        notifs.Insert(0, lastBlockAlert);
+                    }
+                    else if (study.IsRunning)
+                    {
+                        notifs.Insert(0, "🛡 Focus Guard activo: juegos y redes bloqueados (YouTube permitido)");
+                    }
                     if (playing) notifs.Insert(0, "♪ Sonando: " + track + " (" + artist + ")");
                     try
                     {
@@ -1333,12 +1887,14 @@ namespace ZenGlass
 
                     foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing, notifs, study);
                     media.UpdateTrack(track, artist);
+                    if (statsWin.IsVisible) statsWin.RefreshData();
                 };
 
                 foreach (var p in pills)
                 {
                     p.OnToggleStudy = delegate { study.Toggle(); refreshAll(); };
                     p.OnResetStudy = delegate { study.ResetToday(); refreshAll(); };
+                    p.OnOpenStats = openStats;
                 }
 
                 cal.OnEventsChanged = refreshAll;
