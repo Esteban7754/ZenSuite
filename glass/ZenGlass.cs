@@ -348,6 +348,8 @@ namespace ZenGlass
                 _folded = !_folded;
                 _contentRow.Visibility = _folded ? Visibility.Collapsed : Visibility.Visible;
                 if (_folded && _notifDrawer != null) _notifDrawer.Visibility = Visibility.Collapsed;
+                _clockText.FontSize = _folded ? 18.0 : 12.5;
+                _clockText.Margin = _folded ? new Thickness(4, 0, 10, 0) : new Thickness(0, 0, 8, 0);
                 _foldBtn.Content = _folded ? "▾" : "▴";
             };
             mainRow.Children.Add(_foldBtn);
