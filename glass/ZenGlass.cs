@@ -32,6 +32,8 @@ namespace ZenGlass
     {
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const byte VK_LWIN = 0x5B;
+        public const byte VK_N = 0x4E;
         public const byte VK_VOLUME_MUTE = 0xAD;
         public const byte VK_VOLUME_DOWN = 0xAE;
         public const byte VK_VOLUME_UP = 0xAF;
@@ -48,6 +50,14 @@ namespace ZenGlass
 
         [DllImport("user32.dll")]
         public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public static void OpenWindowsNotifications()
+        {
+            keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_N, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_N, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
 
         public static void HideFromAltTab(Window win)
         {
@@ -154,7 +164,7 @@ namespace ZenGlass
         }
     }
 
-    // 1. TOP-CENTER DYNAMIC ISLAND PILL
+    // 1. TOP-CENTER DYNAMIC ISLAND PILL (ALWAYS ON TOP + HOVER NOTIFICATIONS)
     public class TopPillWindow : Window
     {
         private TextBlock _musicText;
@@ -162,8 +172,11 @@ namespace ZenGlass
         private TextBlock _clockText;
         private Border[] _eqBars = new Border[4];
         private StackPanel _contentRow;
+        private Border _notifDrawer;
+        private StackPanel _notifListPanel;
         private Button _foldBtn;
         private bool _folded = false;
+        private DispatcherTimer _leaveTimer;
         private readonly Random _rng = new Random();
 
         private Rect _workArea;
@@ -177,12 +190,37 @@ namespace ZenGlass
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = System.Windows.Media.Brushes.Transparent;
-            Topmost = false;
+            Topmost = true;
             ShowInTaskbar = false;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.Manual;
 
             BuildUi();
+
+            _leaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(320) };
+            _leaveTimer.Tick += delegate
+            {
+                _leaveTimer.Stop();
+                if (!IsMouseOver && _notifDrawer != null)
+                {
+                    _notifDrawer.Visibility = Visibility.Collapsed;
+                }
+            };
+
+            MouseEnter += delegate
+            {
+                _leaveTimer.Stop();
+                if (!_folded && _notifDrawer != null)
+                {
+                    _notifDrawer.Visibility = Visibility.Visible;
+                }
+            };
+            MouseLeave += delegate
+            {
+                _leaveTimer.Stop();
+                _leaveTimer.Start();
+            };
+
             SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); CenterTop(); };
             SizeChanged += delegate { CenterTop(); };
             MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -202,6 +240,7 @@ namespace ZenGlass
             var pill = NativeUtil.MakeLiquidGlassCard(18, new Thickness(14, 7, 12, 7));
             pill.Margin = new Thickness(8);
 
+            var outerStack = new StackPanel();
             var mainRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             _contentRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -308,11 +347,65 @@ namespace ZenGlass
             {
                 _folded = !_folded;
                 _contentRow.Visibility = _folded ? Visibility.Collapsed : Visibility.Visible;
+                if (_folded && _notifDrawer != null) _notifDrawer.Visibility = Visibility.Collapsed;
                 _foldBtn.Content = _folded ? "▾" : "▴";
             };
             mainRow.Children.Add(_foldBtn);
 
-            pill.Child = mainRow;
+            outerStack.Children.Add(mainRow);
+
+            // Hover Notification Drawer (Dynamic Island expansion)
+            _notifDrawer = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                Margin = new Thickness(0, 8, 0, 2),
+                Padding = new Thickness(4, 8, 4, 2),
+                BorderBrush = NativeUtil.B("#26FFFFFF"),
+                BorderThickness = new Thickness(0, 1, 0, 0)
+            };
+            var drawerStack = new StackPanel();
+
+            var drawerHead = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            drawerHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            drawerHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            drawerHead.Children.Add(new TextBlock
+            {
+                Text = "🔔 NOTIFICACIONES Y AVISOS",
+                Foreground = NativeUtil.B("#94A3B8"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 10,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var openWinNotif = new Button
+            {
+                Content = "Centro de Windows (Win+N)",
+                Foreground = NativeUtil.B("#93C5FD"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Padding = new Thickness(8, 2, 8, 2),
+                Cursor = Cursors.Hand
+            };
+            openWinNotif.Click += delegate
+            {
+                _notifDrawer.Visibility = Visibility.Collapsed;
+                NativeUtil.OpenWindowsNotifications();
+            };
+            Grid.SetColumn(openWinNotif, 1);
+            drawerHead.Children.Add(openWinNotif);
+            drawerStack.Children.Add(drawerHead);
+
+            _notifListPanel = new StackPanel();
+            drawerStack.Children.Add(_notifListPanel);
+
+            _notifDrawer.Child = drawerStack;
+            outerStack.Children.Add(_notifDrawer);
+
+            pill.Child = outerStack;
             Content = pill;
         }
 
@@ -327,7 +420,7 @@ namespace ZenGlass
             };
         }
 
-        public void UpdateDisplay(string track, string artist, string nextEvent, bool isPlaying)
+        public void UpdateDisplay(string track, string artist, string nextEvent, bool isPlaying, List<string> notifications)
         {
             _clockText.Text = DateTime.Now.ToString("HH:mm");
             _musicText.Text = isPlaying ? (track + " · " + artist) : "Sin reproducción";
@@ -336,6 +429,43 @@ namespace ZenGlass
             for (int i = 0; i < 4; i++)
             {
                 _eqBars[i].Height = isPlaying ? _rng.Next(3, 12) : 3;
+            }
+
+            if (_notifListPanel != null && notifications != null)
+            {
+                _notifListPanel.Children.Clear();
+                if (notifications.Count == 0)
+                {
+                    _notifListPanel.Children.Add(new TextBlock
+                    {
+                        Text = "Todo despejado · Sin avisos pendientes",
+                        Foreground = NativeUtil.B("#64748B"),
+                        FontSize = 11.5,
+                        Margin = new Thickness(2, 2, 2, 4)
+                    });
+                }
+                else
+                {
+                    foreach (var n in notifications)
+                    {
+                        var row = new Border
+                        {
+                            Background = NativeUtil.B("#18FFFFFF"),
+                            CornerRadius = new CornerRadius(8),
+                            Padding = new Thickness(9, 5, 9, 5),
+                            Margin = new Thickness(0, 2, 0, 2),
+                            Child = new TextBlock
+                            {
+                                Text = n,
+                                Foreground = NativeUtil.B("#E2E8F0"),
+                                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                                FontSize = 11.5,
+                                TextTrimming = TextTrimming.CharacterEllipsis
+                            }
+                        };
+                        _notifListPanel.Children.Add(row);
+                    }
+                }
             }
         }
     }
@@ -400,6 +530,17 @@ namespace ZenGlass
             var ev = _events.FirstOrDefault(delegate(CalEvent x) { return x.DateKey == todayKey; });
             if (ev == null) return "Sin eventos hoy";
             return (string.IsNullOrEmpty(ev.Time) ? "" : ev.Time + " ") + ev.Title;
+        }
+
+        public List<string> GetTodayNotifications()
+        {
+            var list = new List<string>();
+            string todayKey = DateTime.Today.ToString("yyyy-MM-dd");
+            foreach (var ev in _events.Where(delegate(CalEvent x) { return x.DateKey == todayKey; }).Take(4))
+            {
+                list.Add("📅 " + (string.IsNullOrEmpty(ev.Time) ? "" : ev.Time + " · ") + ev.Title);
+            }
+            return list;
         }
 
         private void BuildUi()
@@ -866,21 +1007,21 @@ namespace ZenGlass
 
             app.Startup += delegate
             {
+                // Top pill appears ALWAYS ON TOP on ALL monitors
                 var pills = new List<TopPillWindow>();
-                var cals = new List<CalendarWidgetWindow>();
-                var medias = new List<NowPlayingWindow>();
-
                 foreach (var scr in Forms.Screen.AllScreens)
                 {
-                    Rect wa = NativeUtil.GetWorkAreaDip(scr);
-                    pills.Add(new TopPillWindow(wa));
-                    cals.Add(new CalendarWidgetWindow(wa));
-                    medias.Add(new NowPlayingWindow(wa));
+                    pills.Add(new TopPillWindow(NativeUtil.GetWorkAreaDip(scr)));
                 }
+
+                // Calendar and Now Playing appear ONLY on Primary monitor
+                Rect primaryWa = NativeUtil.GetWorkAreaDip(Forms.Screen.PrimaryScreen);
+                var cal = new CalendarWidgetWindow(primaryWa);
+                var media = new NowPlayingWindow(primaryWa);
 
                 var tray = new Forms.NotifyIcon();
                 tray.Icon = SystemIcons.Application;
-                tray.Text = "ZenGlass — Widgets Liquid Glass (Multi-Monitor)";
+                tray.Text = "ZenGlass — Widgets Liquid Glass";
                 tray.Visible = true;
                 var menu = new Forms.ContextMenuStrip();
                 menu.Items.Add("Mostrar / Ocultar Píldoras", null, delegate
@@ -891,43 +1032,38 @@ namespace ZenGlass
                         foreach (var w in pills) { if (anyVis) w.Hide(); else w.Show(); }
                     });
                 });
-                menu.Items.Add("Mostrar / Ocultar Calendarios", null, delegate
-                {
-                    app.Dispatcher.Invoke(delegate
-                    {
-                        bool anyVis = cals.Any(delegate(CalendarWidgetWindow w) { return w.IsVisible; });
-                        foreach (var w in cals) { if (anyVis) w.Hide(); else w.Show(); }
-                    });
-                });
-                menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate
-                {
-                    app.Dispatcher.Invoke(delegate
-                    {
-                        bool anyVis = medias.Any(delegate(NowPlayingWindow w) { return w.IsVisible; });
-                        foreach (var w in medias) { if (anyVis) w.Hide(); else w.Show(); }
-                    });
-                });
+                menu.Items.Add("Mostrar / Ocultar Calendario", null, delegate { app.Dispatcher.Invoke(delegate { if (cal.IsVisible) cal.Hide(); else cal.Show(); }); });
+                menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate { app.Dispatcher.Invoke(delegate { if (media.IsVisible) media.Hide(); else media.Show(); }); });
                 menu.Items.Add(new Forms.ToolStripSeparator());
                 menu.Items.Add("Salir", null, delegate { tray.Visible = false; tray.Dispose(); app.Dispatcher.Invoke(delegate { app.Shutdown(); }); });
                 tray.ContextMenuStrip = menu;
+
+                string tasksFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_tasks.txt";
 
                 Action refreshAll = delegate
                 {
                     string artist;
                     string track = NativeUtil.DetectNowPlaying(out artist);
                     bool playing = (track != "Sin reproducción");
-                    string nextEv = (cals.Count > 0) ? cals[0].GetNextTodayEventSummary() : "Sin eventos hoy";
-                    foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing);
-                    foreach (var m in medias) m.UpdateTrack(track, artist);
+                    string nextEv = cal.GetNextTodayEventSummary();
+
+                    var notifs = cal.GetTodayNotifications();
+                    if (playing) notifs.Insert(0, "♪ Sonando: " + track + " (" + artist + ")");
+                    try
+                    {
+                        if (File.Exists(tasksFile))
+                        {
+                            int pending = File.ReadAllLines(tasksFile).Count(delegate(string l) { return l.StartsWith("0|"); });
+                            if (pending > 0) notifs.Add("✓ Tienes " + pending + " tarea(s) pendiente(s) en ZenHUD");
+                        }
+                    }
+                    catch { }
+
+                    foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing, notifs);
+                    media.UpdateTrack(track, artist);
                 };
 
-                Action syncCalendars = delegate
-                {
-                    foreach (var c in cals) c.ReloadFromDisk();
-                    refreshAll();
-                };
-
-                foreach (var c in cals) c.OnEventsChanged = syncCalendars;
+                cal.OnEventsChanged = refreshAll;
                 refreshAll();
 
                 var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
@@ -935,8 +1071,8 @@ namespace ZenGlass
                 timer.Start();
 
                 foreach (var p in pills) p.Show();
-                foreach (var c in cals) c.Show();
-                foreach (var m in medias) m.Show();
+                cal.Show();
+                media.Show();
             };
 
             app.Run();

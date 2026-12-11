@@ -1564,14 +1564,10 @@ namespace ZenHUD
             {
                 double sx = 1.0, sy = 1.0;
                 try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) { sx = g.DpiX / 96.0; sy = g.DpiY / 96.0; } } catch { }
-                var screens = Forms.Screen.AllScreens;
-                for (int i = 0; i < screens.Length; i++)
-                {
-                    var waPx = screens[i].WorkingArea;
-                    var waDip = new Rect(waPx.Left / sx, waPx.Top / sy, waPx.Width / sx, waPx.Height / sy);
-                    var win = new HudWindow(waDip, i, i == 0);
-                    win.Show();
-                }
+                var waPx = Forms.Screen.PrimaryScreen.WorkingArea;
+                var waDip = new Rect(waPx.Left / sx, waPx.Top / sy, waPx.Width / sx, waPx.Height / sy);
+                var win = new HudWindow(waDip, 0, true);
+                win.Show();
             };
             app.Run();
         }
