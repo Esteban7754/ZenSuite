@@ -28,6 +28,136 @@ namespace ZenGlass
         public string Title;
     }
 
+    public class StudyTracker
+    {
+        private readonly string _logFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\study_log.txt";
+        private Dictionary<string, int> _dailySeconds = new Dictionary<string, int>();
+        private DateTime _sessionStartUtc = DateTime.MinValue;
+        public bool IsRunning { get; private set; }
+
+        public StudyTracker()
+        {
+            Load();
+        }
+
+        private string TodayKey() { return DateTime.Today.ToString("yyyy-MM-dd"); }
+
+        public void Toggle()
+        {
+            if (IsRunning)
+            {
+                CommitRunningSession();
+                IsRunning = false;
+                Save();
+            }
+            else
+            {
+                _sessionStartUtc = DateTime.UtcNow;
+                IsRunning = true;
+            }
+        }
+
+        public void FlushIfRunning()
+        {
+            if (!IsRunning) return;
+            CommitRunningSession();
+            _sessionStartUtc = DateTime.UtcNow;
+            Save();
+        }
+
+        public void ResetToday()
+        {
+            IsRunning = false;
+            _dailySeconds[TodayKey()] = 0;
+            Save();
+        }
+
+        private void CommitRunningSession()
+        {
+            if (!IsRunning) return;
+            int elapsed = (int)Math.Max(0, (DateTime.UtcNow - _sessionStartUtc).TotalSeconds);
+            string k = TodayKey();
+            int prev;
+            _dailySeconds.TryGetValue(k, out prev);
+            _dailySeconds[k] = prev + elapsed;
+        }
+
+        public int GetTodaySeconds()
+        {
+            string k = TodayKey();
+            int saved;
+            _dailySeconds.TryGetValue(k, out saved);
+            if (IsRunning)
+            {
+                saved += (int)Math.Max(0, (DateTime.UtcNow - _sessionStartUtc).TotalSeconds);
+            }
+            return saved;
+        }
+
+        public int GetWeekSeconds()
+        {
+            int total = 0;
+            DateTime today = DateTime.Today;
+            for (int i = 0; i < 7; i++)
+            {
+                string k = today.AddDays(-i).ToString("yyyy-MM-dd");
+                if (i == 0) total += GetTodaySeconds();
+                else
+                {
+                    int s;
+                    if (_dailySeconds.TryGetValue(k, out s)) total += s;
+                }
+            }
+            return total;
+        }
+
+        public static string FormatShort(int totalSec)
+        {
+            int h = totalSec / 3600;
+            int m = (totalSec % 3600) / 60;
+            return string.Format("{0}h {1:00}m", h, m);
+        }
+
+        public static string FormatLive(int totalSec)
+        {
+            int h = totalSec / 3600;
+            int m = (totalSec % 3600) / 60;
+            int s = totalSec % 60;
+            return string.Format("{0:00}:{1:00}:{2:00}", h, m, s);
+        }
+
+        private void Load()
+        {
+            _dailySeconds.Clear();
+            try
+            {
+                if (File.Exists(_logFile))
+                {
+                    foreach (var line in File.ReadAllLines(_logFile))
+                    {
+                        var p = line.Split('|');
+                        int sec;
+                        if (p.Length >= 2 && int.TryParse(p[1], out sec)) _dailySeconds[p[0]] = sec;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void Save()
+        {
+            try
+            {
+                var lines = _dailySeconds.OrderByDescending(delegate(KeyValuePair<string, int> kv) { return kv.Key; })
+                    .Take(60)
+                    .Select(delegate(KeyValuePair<string, int> kv) { return kv.Key + "|" + kv.Value; })
+                    .ToArray();
+                File.WriteAllLines(_logFile, lines);
+            }
+            catch { }
+        }
+    }
+
     public static class NativeUtil
     {
         public const int GWL_EXSTYLE = -20;
@@ -170,6 +300,10 @@ namespace ZenGlass
         private TextBlock _musicText;
         private TextBlock _eventText;
         private TextBlock _clockText;
+        private Border _studyBtnBorder;
+        private Border _studyDot;
+        private TextBlock _studyText;
+        private TextBlock _studySummaryText;
         private Border[] _eqBars = new Border[4];
         private StackPanel _contentRow;
         private Border _notifDrawer;
@@ -181,6 +315,8 @@ namespace ZenGlass
 
         private Rect _workArea;
         public Action OnCycleWall;
+        public Action OnToggleStudy;
+        public Action OnResetStudy;
 
         public TopPillWindow(Rect workArea)
         {
@@ -318,6 +454,48 @@ namespace ZenGlass
             // Divider 2
             _contentRow.Children.Add(MakeSep());
 
+            // Study Clock-In Pill (1-click toggle)
+            _studyBtnBorder = new Border
+            {
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderBrush = NativeUtil.B("#33FFFFFF"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 2, 8, 2),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Clic para fichar entrada / pausar estudio"
+            };
+            var studyRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _studyDot = new Border
+            {
+                Width = 6.5, Height = 6.5, CornerRadius = new CornerRadius(3.5),
+                Background = NativeUtil.B("#64748B"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 5, 0)
+            };
+            _studyText = new TextBlock
+            {
+                Text = "0h 00m",
+                Foreground = NativeUtil.B("#E2E8F0"),
+                FontFamily = new System.Windows.Media.FontFamily("Cascadia Code"),
+                FontSize = 11.2,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            studyRow.Children.Add(_studyDot);
+            studyRow.Children.Add(_studyText);
+            _studyBtnBorder.Child = studyRow;
+            _studyBtnBorder.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (OnToggleStudy != null) OnToggleStudy();
+            };
+            _contentRow.Children.Add(_studyBtnBorder);
+
+            // Divider 3
+            _contentRow.Children.Add(MakeSep());
+
             mainRow.Children.Add(_contentRow);
 
             // Clock segment (always visible even when folded)
@@ -404,6 +582,57 @@ namespace ZenGlass
             _notifListPanel = new StackPanel();
             drawerStack.Children.Add(_notifListPanel);
 
+            // Study tracker summary bar inside hover drawer
+            var studyFoot = new Grid { Margin = new Thickness(0, 7, 0, 2) };
+            studyFoot.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            studyFoot.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _studySummaryText = new TextBlock
+            {
+                Text = "📚 Hoy: 0h 00m · Semana: 0h 00m",
+                Foreground = NativeUtil.B("#A7F3D0"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_studySummaryText, 0);
+            studyFoot.Children.Add(_studySummaryText);
+
+            var studyBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var toggleStudyBtn = new Button
+            {
+                Content = "Fichar / Pausar",
+                Foreground = NativeUtil.B("#34D399"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Padding = new Thickness(7, 2, 7, 2),
+                Cursor = Cursors.Hand
+            };
+            toggleStudyBtn.Click += delegate { if (OnToggleStudy != null) OnToggleStudy(); };
+
+            var resetStudyBtn = new Button
+            {
+                Content = "↺",
+                ToolTip = "Reiniciar contador de hoy",
+                Foreground = NativeUtil.B("#94A3B8"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 11,
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(4, 0, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            resetStudyBtn.Click += delegate { if (OnResetStudy != null) OnResetStudy(); };
+
+            studyBtns.Children.Add(toggleStudyBtn);
+            studyBtns.Children.Add(resetStudyBtn);
+            Grid.SetColumn(studyBtns, 1);
+            studyFoot.Children.Add(studyBtns);
+            drawerStack.Children.Add(studyFoot);
+
             _notifDrawer.Child = drawerStack;
             outerStack.Children.Add(_notifDrawer);
 
@@ -422,11 +651,37 @@ namespace ZenGlass
             };
         }
 
-        public void UpdateDisplay(string track, string artist, string nextEvent, bool isPlaying, List<string> notifications)
+        public void UpdateDisplay(string track, string artist, string nextEvent, bool isPlaying, List<string> notifications, StudyTracker study)
         {
             _clockText.Text = DateTime.Now.ToString("HH:mm");
             _musicText.Text = isPlaying ? (track + " · " + artist) : "Sin reproducción";
             _eventText.Text = string.IsNullOrEmpty(nextEvent) ? "Sin eventos hoy" : nextEvent;
+
+            if (study != null && _studyText != null)
+            {
+                int todaySec = study.GetTodaySeconds();
+                int weekSec = study.GetWeekSeconds();
+                if (study.IsRunning)
+                {
+                    _studyDot.Background = NativeUtil.B("#34D399");
+                    _studyBtnBorder.BorderBrush = NativeUtil.B("#8834D399");
+                    _studyBtnBorder.Background = NativeUtil.B("#2834D399");
+                    _studyText.Text = StudyTracker.FormatLive(todaySec);
+                    _studyText.Foreground = NativeUtil.B("#A7F3D0");
+                }
+                else
+                {
+                    _studyDot.Background = NativeUtil.B("#64748B");
+                    _studyBtnBorder.BorderBrush = NativeUtil.B("#33FFFFFF");
+                    _studyBtnBorder.Background = NativeUtil.B("#1EFFFFFF");
+                    _studyText.Text = (todaySec > 0) ? StudyTracker.FormatShort(todaySec) : "Fichar";
+                    _studyText.Foreground = NativeUtil.B("#CBD5E1");
+                }
+                if (_studySummaryText != null)
+                {
+                    _studySummaryText.Text = "📚 Hoy: " + StudyTracker.FormatShort(todaySec) + " · Semana: " + StudyTracker.FormatShort(weekSec);
+                }
+            }
 
             for (int i = 0; i < 4; i++)
             {
@@ -1009,6 +1264,10 @@ namespace ZenGlass
 
             app.Startup += delegate
             {
+                // Study clock-in tracker shared across all screens
+                var study = new StudyTracker();
+                int tickCount = 0;
+
                 // Top pill appears ALWAYS ON TOP on ALL monitors
                 var pills = new List<TopPillWindow>();
                 foreach (var scr in Forms.Screen.AllScreens)
@@ -1026,6 +1285,8 @@ namespace ZenGlass
                 tray.Text = "ZenGlass — Widgets Liquid Glass";
                 tray.Visible = true;
                 var menu = new Forms.ContextMenuStrip();
+                menu.Items.Add("Fichar / Pausar estudio", null, delegate { app.Dispatcher.Invoke(delegate { study.Toggle(); }); });
+                menu.Items.Add(new Forms.ToolStripSeparator());
                 menu.Items.Add("Mostrar / Ocultar Píldoras", null, delegate
                 {
                     app.Dispatcher.Invoke(delegate
@@ -1037,13 +1298,22 @@ namespace ZenGlass
                 menu.Items.Add("Mostrar / Ocultar Calendario", null, delegate { app.Dispatcher.Invoke(delegate { if (cal.IsVisible) cal.Hide(); else cal.Show(); }); });
                 menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate { app.Dispatcher.Invoke(delegate { if (media.IsVisible) media.Hide(); else media.Show(); }); });
                 menu.Items.Add(new Forms.ToolStripSeparator());
-                menu.Items.Add("Salir", null, delegate { tray.Visible = false; tray.Dispose(); app.Dispatcher.Invoke(delegate { app.Shutdown(); }); });
+                menu.Items.Add("Salir", null, delegate
+                {
+                    study.FlushIfRunning();
+                    tray.Visible = false;
+                    tray.Dispose();
+                    app.Dispatcher.Invoke(delegate { app.Shutdown(); });
+                });
                 tray.ContextMenuStrip = menu;
 
                 string tasksFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\hud\hud_tasks.txt";
 
                 Action refreshAll = delegate
                 {
+                    tickCount++;
+                    if (tickCount % 30 == 0) study.FlushIfRunning();
+
                     string artist;
                     string track = NativeUtil.DetectNowPlaying(out artist);
                     bool playing = (track != "Sin reproducción");
@@ -1061,16 +1331,24 @@ namespace ZenGlass
                     }
                     catch { }
 
-                    foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing, notifs);
+                    foreach (var p in pills) p.UpdateDisplay(track, artist, nextEv, playing, notifs, study);
                     media.UpdateTrack(track, artist);
                 };
+
+                foreach (var p in pills)
+                {
+                    p.OnToggleStudy = delegate { study.Toggle(); refreshAll(); };
+                    p.OnResetStudy = delegate { study.ResetToday(); refreshAll(); };
+                }
 
                 cal.OnEventsChanged = refreshAll;
                 refreshAll();
 
-                var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+                var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(950) };
                 timer.Tick += delegate { refreshAll(); };
                 timer.Start();
+
+                app.Exit += delegate { study.FlushIfRunning(); };
 
                 foreach (var p in pills) p.Show();
                 cal.Show();

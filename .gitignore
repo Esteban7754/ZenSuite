@@ -18,4 +18,5 @@ hud/hud_collapsed.txt
 launcher/launch_stats.txt
 snap/clip_pins.txt
 glass/calendar_events.txt
+glass/study_log.txt
 restore.ps1
