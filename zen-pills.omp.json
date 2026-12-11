@@ -1,0 +1,123 @@
+{
+  "$schema": "https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/schema.json",
+  "version": 3,
+  "final_space": true,
+  "console_title_template": "{{ .Folder }}",
+  "blocks": [
+    {
+      "type": "prompt",
+      "alignment": "left",
+      "newline": true,
+      "segments": [
+        {
+          "type": "os",
+          "style": "diamond",
+          "leading_diamond": "\ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#93C5FD",
+          "background": "#1E2638",
+          "template": " {{ if .WSL }}WSL {{ end }}{{.Icon}} "
+        },
+        {
+          "type": "path",
+          "style": "diamond",
+          "leading_diamond": " \ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#F8FAFC",
+          "background": "#2563EB",
+          "properties": {
+            "style": "agnoster_short",
+            "max_depth": 2,
+            "folder_icon": "\u2026",
+            "home_icon": "~"
+          },
+          "template": " \uf07c {{ .Path }} "
+        },
+        {
+          "type": "git",
+          "style": "diamond",
+          "leading_diamond": " \ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#F5F3FF",
+          "background": "#6D28D9",
+          "background_templates": [
+            "{{ if or (.Working.Changed) (.Staging.Changed) }}#B45309{{ end }}",
+            "{{ if and (gt .Ahead 0) (gt .Behind 0) }}#BE123C{{ end }}"
+          ],
+          "properties": {
+            "fetch_status": true,
+            "branch_icon": "\ue725 "
+          },
+          "template": " {{ .HEAD }}{{ if .Working.Changed }} \uf044 {{ .Working.String }}{{ end }}{{ if .Staging.Changed }} \uf046 {{ .Staging.String }}{{ end }} "
+        },
+        {
+          "type": "python",
+          "style": "diamond",
+          "leading_diamond": " \ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#ECFDF5",
+          "background": "#047857",
+          "template": " \ue235 {{ .Venv }}{{ if .Full }} {{ .Major }}.{{ .Minor }}{{ end }} "
+        },
+        {
+          "type": "node",
+          "style": "diamond",
+          "leading_diamond": " \ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#ECFDF5",
+          "background": "#0F766E",
+          "template": " \ue718 {{ .Major }}.{{ .Minor }} "
+        },
+        {
+          "type": "executiontime",
+          "style": "diamond",
+          "leading_diamond": " \ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#FEF3C7",
+          "background": "#92400E",
+          "properties": {
+            "threshold": 500,
+            "style": "roundrock"
+          },
+          "template": " \uf252 {{ .FormattedMs }} "
+        }
+      ]
+    },
+    {
+      "type": "rprompt",
+      "segments": [
+        {
+          "type": "time",
+          "style": "diamond",
+          "leading_diamond": "\ue0b6",
+          "trailing_diamond": "\ue0b4",
+          "foreground": "#94A3B8",
+          "background": "#181E2C",
+          "properties": {
+            "time_format": "15:04"
+          },
+          "template": " \uf017 {{ .CurrentDate | date .Format }} "
+        }
+      ]
+    },
+    {
+      "type": "prompt",
+      "alignment": "left",
+      "newline": true,
+      "segments": [
+        {
+          "type": "status",
+          "style": "plain",
+          "foreground": "#34D399",
+          "foreground_templates": [
+            "{{ if gt .Code 0 }}#FB7185{{ end }}"
+          ],
+          "properties": {
+            "always_enabled": true
+          },
+          "template": " \u276f"
+        }
+      ]
+    }
+  ]
+}

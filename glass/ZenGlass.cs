@@ -1,0 +1,895 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+using MediaColor = System.Windows.Media.Color;
+using MediaBrush = System.Windows.Media.SolidColorBrush;
+using IOPath = System.IO.Path;
+
+namespace ZenGlass
+{
+    public class CalEvent
+    {
+        public string DateKey; // yyyy-MM-dd
+        public string Time;    // HH:mm
+        public string Title;
+    }
+
+    public static class NativeUtil
+    {
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const byte VK_VOLUME_MUTE = 0xAD;
+        public const byte VK_VOLUME_DOWN = 0xAE;
+        public const byte VK_VOLUME_UP = 0xAF;
+        public const byte VK_MEDIA_NEXT_TRACK = 0xB0;
+        public const byte VK_MEDIA_PREV_TRACK = 0xB1;
+        public const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public static void HideFromAltTab(Window win)
+        {
+            var h = new WindowInteropHelper(win).Handle;
+            int ex = GetWindowLong(h, GWL_EXSTYLE);
+            SetWindowLong(h, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+        }
+
+        public static void SendKey(byte vk)
+        {
+            keybd_event(vk, 0, 0, UIntPtr.Zero);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        public static MediaColor C(string hex)
+        {
+            return (MediaColor)System.Windows.Media.ColorConverter.ConvertFromString(hex);
+        }
+
+        public static MediaBrush B(string hex)
+        {
+            return new MediaBrush(C(hex));
+        }
+
+        public static Border MakeLiquidGlassCard(double cornerRadius, Thickness padding)
+        {
+            var borderBrush = new LinearGradientBrush(C("#58FFFFFF"), C("#1EFFFFFF"), 135);
+            var bgBrush = new LinearGradientBrush(C("#C8111520"), C("#B8090C14"), 135);
+            return new Border
+            {
+                Margin = new Thickness(12),
+                Padding = padding,
+                CornerRadius = new CornerRadius(cornerRadius),
+                Background = bgBrush,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                Effect = new DropShadowEffect
+                {
+                    Color = MediaColor.FromRgb(0, 0, 0),
+                    BlurRadius = 24,
+                    ShadowDepth = 6,
+                    Opacity = 0.55
+                }
+            };
+        }
+
+        public static string DetectNowPlaying(out string artist)
+        {
+            artist = "Windows Media";
+            try
+            {
+                // Check Spotify
+                foreach (var p in Process.GetProcessesByName("Spotify"))
+                {
+                    string t = p.MainWindowTitle;
+                    if (!string.IsNullOrWhiteSpace(t) && !t.Equals("Spotify", StringComparison.OrdinalIgnoreCase) && !t.Equals("Spotify Free", StringComparison.OrdinalIgnoreCase) && !t.Equals("Spotify Premium", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int dash = t.IndexOf(" - ");
+                        if (dash > 0)
+                        {
+                            artist = t.Substring(0, dash).Trim();
+                            return t.Substring(dash + 3).Trim();
+                        }
+                        artist = "Spotify";
+                        return t;
+                    }
+                }
+                // Check browsers playing YouTube / YouTube Music
+                string[] browsers = new string[] { "chrome", "msedge", "brave", "firefox", "opera" };
+                foreach (var b in browsers)
+                {
+                    foreach (var p in Process.GetProcessesByName(b))
+                    {
+                        string t = p.MainWindowTitle;
+                        if (string.IsNullOrWhiteSpace(t)) continue;
+                        if (t.IndexOf("YouTube", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            string clean = t.Replace(" - YouTube Music", "").Replace(" - YouTube", "").Replace(" - Google Chrome", "").Replace(" - Microsoft​ Edge", "").Replace(" - Brave", "").Trim();
+                            artist = t.IndexOf("YouTube Music", StringComparison.OrdinalIgnoreCase) >= 0 ? "YouTube Music" : "YouTube";
+                            if (!string.IsNullOrEmpty(clean) && clean != "YouTube") return clean;
+                        }
+                    }
+                }
+            }
+            catch { }
+            artist = "Listo para reproducir";
+            return "Sin reproducción";
+        }
+    }
+
+    // 1. TOP-CENTER DYNAMIC ISLAND PILL
+    public class TopPillWindow : Window
+    {
+        private TextBlock _musicText;
+        private TextBlock _eventText;
+        private TextBlock _clockText;
+        private Border[] _eqBars = new Border[4];
+        private StackPanel _contentRow;
+        private Button _foldBtn;
+        private bool _folded = false;
+        private readonly Random _rng = new Random();
+
+        public Action OnCycleWall;
+
+        public TopPillWindow()
+        {
+            Title = "ZenGlass Pill";
+            SizeToContent = SizeToContent.WidthAndHeight;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            Topmost = false;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+
+            BuildUi();
+            SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); CenterTop(); };
+            SizeChanged += delegate { CenterTop(); };
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2 && OnCycleWall != null) OnCycleWall();
+            };
+        }
+
+        private void CenterTop()
+        {
+            var wa = SystemParameters.WorkArea;
+            Left = (wa.Width - ActualWidth) / 2.0 + wa.Left;
+            Top = wa.Top + 6;
+        }
+
+        private void BuildUi()
+        {
+            var pill = NativeUtil.MakeLiquidGlassCard(18, new Thickness(14, 7, 12, 7));
+            pill.Margin = new Thickness(8);
+
+            var mainRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            _contentRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            // Music segment
+            _contentRow.Children.Add(new TextBlock
+            {
+                Text = "♪",
+                Foreground = NativeUtil.B("#93C5FD"),
+                FontSize = 13,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            });
+
+            _musicText = new TextBlock
+            {
+                Text = "Sin reproducción",
+                Foreground = NativeUtil.B("#F1F5F9"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                MaxWidth = 190,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _contentRow.Children.Add(_musicText);
+
+            // Equalizer bars
+            var eqPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Height = 12,
+                Margin = new Thickness(8, 0, 12, 1)
+            };
+            for (int i = 0; i < 4; i++)
+            {
+                _eqBars[i] = new Border
+                {
+                    Width = 2.4,
+                    Height = 4,
+                    CornerRadius = new CornerRadius(1.2),
+                    Background = NativeUtil.B("#60A5FA"),
+                    Margin = new Thickness(1.2, 0, 1.2, 0),
+                    VerticalAlignment = VerticalAlignment.Bottom
+                };
+                eqPanel.Children.Add(_eqBars[i]);
+            }
+            _contentRow.Children.Add(eqPanel);
+
+            // Divider 1
+            _contentRow.Children.Add(MakeSep());
+
+            // Event segment
+            _contentRow.Children.Add(new Border
+            {
+                Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
+                Background = NativeUtil.B("#FB923C"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0)
+            });
+
+            _eventText = new TextBlock
+            {
+                Text = "Sin eventos hoy",
+                Foreground = NativeUtil.B("#CBD5E1"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 12,
+                MaxWidth = 175,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _contentRow.Children.Add(_eventText);
+
+            // Divider 2
+            _contentRow.Children.Add(MakeSep());
+
+            mainRow.Children.Add(_contentRow);
+
+            // Clock segment (always visible even when folded)
+            _clockText = new TextBlock
+            {
+                Text = "00:00",
+                Foreground = NativeUtil.B("#FFFFFF"),
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            mainRow.Children.Add(_clockText);
+
+            _foldBtn = new Button
+            {
+                Content = "▴",
+                Foreground = NativeUtil.B("#94A3B8"),
+                Background = System.Windows.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                FontSize = 11,
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(2, 0, 2, 0)
+            };
+            _foldBtn.Click += delegate
+            {
+                _folded = !_folded;
+                _contentRow.Visibility = _folded ? Visibility.Collapsed : Visibility.Visible;
+                _foldBtn.Content = _folded ? "▾" : "▴";
+            };
+            mainRow.Children.Add(_foldBtn);
+
+            pill.Child = mainRow;
+            Content = pill;
+        }
+
+        private Border MakeSep()
+        {
+            return new Border
+            {
+                Width = 1, Height = 13,
+                Background = NativeUtil.B("#33FFFFFF"),
+                Margin = new Thickness(10, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        public void UpdateDisplay(string track, string artist, string nextEvent, bool isPlaying)
+        {
+            _clockText.Text = DateTime.Now.ToString("HH:mm");
+            _musicText.Text = isPlaying ? (track + " · " + artist) : "Sin reproducción";
+            _eventText.Text = string.IsNullOrEmpty(nextEvent) ? "Sin eventos hoy" : nextEvent;
+
+            for (int i = 0; i < 4; i++)
+            {
+                _eqBars[i].Height = isPlaying ? _rng.Next(3, 12) : 3;
+            }
+        }
+    }
+
+    // 2. CALENDAR WIDGET (TOP-RIGHT)
+    public class CalendarWidgetWindow : Window
+    {
+        private readonly string _eventsFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\glass\calendar_events.txt";
+        private readonly CultureInfo _es = new CultureInfo("es-ES");
+        private List<CalEvent> _events = new List<CalEvent>();
+        private DateTime _selectedDate = DateTime.Today;
+        private DateTime _weekAnchor = DateTime.Today;
+
+        private TextBlock _monthTitle;
+        private Grid _weekGrid;
+        private StackPanel _eventsPanel;
+        private Border _addPanel;
+        private TextBox _timeInput;
+        private TextBox _titleInput;
+
+        public Action OnEventsChanged;
+
+        public CalendarWidgetWindow()
+        {
+            Title = "ZenGlass Calendar";
+            Width = 310;
+            SizeToContent = SizeToContent.Height;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            Topmost = false;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+
+            LoadEvents();
+            BuildUi();
+            RenderWeek();
+            RenderEvents();
+
+            var wa = SystemParameters.WorkArea;
+            Left = wa.Right - Width - 18;
+            Top = wa.Top + 56;
+
+            SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); };
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.OriginalSource is TextBox) return;
+                if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } }
+            };
+        }
+
+        public string GetNextTodayEventSummary()
+        {
+            string todayKey = DateTime.Today.ToString("yyyy-MM-dd");
+            var ev = _events.FirstOrDefault(delegate(CalEvent x) { return x.DateKey == todayKey; });
+            if (ev == null) return "Sin eventos hoy";
+            return (string.IsNullOrEmpty(ev.Time) ? "" : ev.Time + " ") + ev.Title;
+        }
+
+        private void BuildUi()
+        {
+            var card = NativeUtil.MakeLiquidGlassCard(18, new Thickness(16, 13, 16, 14));
+            var stack = new StackPanel();
+
+            // Header
+            var topRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleP = new StackPanel { Orientation = Orientation.Horizontal };
+            titleP.Children.Add(new TextBlock { Text = "📅", FontSize = 12, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+            titleP.Children.Add(new TextBlock { Text = "Calendario", Foreground = NativeUtil.B("#CBD5E1"), FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(titleP, 0);
+            topRow.Children.Add(titleP);
+
+            var hideBtn = MakeIconBtn("×");
+            hideBtn.Click += delegate { Hide(); };
+            Grid.SetColumn(hideBtn, 1);
+            topRow.Children.Add(hideBtn);
+            stack.Children.Add(topRow);
+
+            // Month & nav row
+            var monthRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            monthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            monthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _monthTitle = new TextBlock
+            {
+                Text = "",
+                Foreground = NativeUtil.B("#FFFFFF"),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_monthTitle, 0);
+            monthRow.Children.Add(_monthTitle);
+
+            var nav = new StackPanel { Orientation = Orientation.Horizontal };
+            var prevW = MakeIconBtn("‹");
+            prevW.Click += delegate { _weekAnchor = _weekAnchor.AddDays(-7); RenderWeek(); };
+            var nextW = MakeIconBtn("›");
+            nextW.Margin = new Thickness(4, 0, 4, 0);
+            nextW.Click += delegate { _weekAnchor = _weekAnchor.AddDays(7); RenderWeek(); };
+            var addB = MakeIconBtn("+");
+            addB.Click += delegate { _addPanel.Visibility = (_addPanel.Visibility == Visibility.Visible) ? Visibility.Collapsed : Visibility.Visible; if (_addPanel.Visibility == Visibility.Visible) _titleInput.Focus(); };
+            nav.Children.Add(prevW);
+            nav.Children.Add(nextW);
+            nav.Children.Add(addB);
+            Grid.SetColumn(nav, 1);
+            monthRow.Children.Add(nav);
+            stack.Children.Add(monthRow);
+
+            // 7-day strip
+            _weekGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            for (int i = 0; i < 7; i++) _weekGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            stack.Children.Add(_weekGrid);
+
+            // Add event mini form (collapsed by default)
+            _addPanel = new Border
+            {
+                Background = NativeUtil.B("#26FFFFFF"),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 8),
+                Visibility = Visibility.Collapsed
+            };
+            var addGrid = new Grid();
+            addGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
+            addGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            _timeInput = new TextBox { Text = "18:00", Background = System.Windows.Media.Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = NativeUtil.B("#FB923C"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            _titleInput = new TextBox { Text = "", Background = System.Windows.Media.Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = NativeUtil.B("#FFFFFF"), CaretBrush = NativeUtil.B("#FFFFFF"), FontSize = 11.5, Margin = new Thickness(6, 0, 0, 0) };
+            _titleInput.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    string ttl = (_titleInput.Text ?? "").Trim();
+                    if (!string.IsNullOrEmpty(ttl))
+                    {
+                        _events.Add(new CalEvent { DateKey = _selectedDate.ToString("yyyy-MM-dd"), Time = (_timeInput.Text ?? "").Trim(), Title = ttl });
+                        _titleInput.Text = "";
+                        _addPanel.Visibility = Visibility.Collapsed;
+                        SaveEvents();
+                        RenderWeek();
+                        RenderEvents();
+                        if (OnEventsChanged != null) OnEventsChanged();
+                    }
+                    e.Handled = true;
+                }
+                else if (e.Key == Key.Escape)
+                {
+                    _addPanel.Visibility = Visibility.Collapsed;
+                    e.Handled = true;
+                }
+            };
+            Grid.SetColumn(_timeInput, 0);
+            Grid.SetColumn(_titleInput, 1);
+            addGrid.Children.Add(_timeInput);
+            addGrid.Children.Add(_titleInput);
+            _addPanel.Child = addGrid;
+            stack.Children.Add(_addPanel);
+
+            // Divider
+            stack.Children.Add(new Border { Height = 1, Background = NativeUtil.B("#24FFFFFF"), Margin = new Thickness(0, 0, 0, 8) });
+
+            // Events list
+            _eventsPanel = new StackPanel();
+            stack.Children.Add(_eventsPanel);
+
+            card.Child = stack;
+            Content = card;
+        }
+
+        private Button MakeIconBtn(string txt)
+        {
+            return new Button
+            {
+                Content = txt,
+                Foreground = NativeUtil.B("#CBD5E1"),
+                Background = NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                Width = 22, Height = 22,
+                FontSize = 13,
+                Cursor = Cursors.Hand
+            };
+        }
+
+        private void RenderWeek()
+        {
+            string m = _weekAnchor.ToString("MMMM yyyy", _es);
+            _monthTitle.Text = char.ToUpper(m[0]) + m.Substring(1);
+
+            _weekGrid.Children.Clear();
+            int diffToMon = ((int)_weekAnchor.DayOfWeek + 6) % 7;
+            DateTime monday = _weekAnchor.AddDays(-diffToMon);
+            string[] dayNames = new string[] { "LU", "MA", "MI", "JU", "VI", "SA", "DO" };
+
+            for (int i = 0; i < 7; i++)
+            {
+                DateTime day = monday.AddDays(i);
+                string key = day.ToString("yyyy-MM-dd");
+                bool isSel = (day.Date == _selectedDate.Date);
+                bool isToday = (day.Date == DateTime.Today);
+                bool hasEv = _events.Any(delegate(CalEvent x) { return x.DateKey == key; });
+
+                var col = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Cursor = Cursors.Hand };
+                col.Children.Add(new TextBlock
+                {
+                    Text = dayNames[i],
+                    Foreground = NativeUtil.B("#94A3B8"),
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 0, 0, 4)
+                });
+
+                var circle = new Border
+                {
+                    Width = 28, Height = 28,
+                    CornerRadius = new CornerRadius(14),
+                    Background = isSel ? NativeUtil.B("#FFFFFF") : (isToday ? NativeUtil.B("#33FFFFFF") : System.Windows.Media.Brushes.Transparent),
+                    Child = new TextBlock
+                    {
+                        Text = day.Day.ToString(),
+                        Foreground = isSel ? NativeUtil.B("#0F172A") : NativeUtil.B("#F1F5F9"),
+                        FontSize = 12,
+                        FontWeight = (isSel || isToday) ? FontWeights.Bold : FontWeights.Normal,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                col.Children.Add(circle);
+
+                col.Children.Add(new Border
+                {
+                    Width = 4, Height = 4, CornerRadius = new CornerRadius(2),
+                    Background = hasEv ? NativeUtil.B("#FB923C") : System.Windows.Media.Brushes.Transparent,
+                    Margin = new Thickness(0, 3, 0, 0),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+
+                DateTime captured = day;
+                col.MouseLeftButtonUp += delegate
+                {
+                    _selectedDate = captured;
+                    RenderWeek();
+                    RenderEvents();
+                };
+
+                Grid.SetColumn(col, i);
+                _weekGrid.Children.Add(col);
+            }
+        }
+
+        private void RenderEvents()
+        {
+            _eventsPanel.Children.Clear();
+            string key = _selectedDate.ToString("yyyy-MM-dd");
+            var dayEvents = _events.Where(delegate(CalEvent x) { return x.DateKey == key; }).ToList();
+
+            if (dayEvents.Count == 0)
+            {
+                _eventsPanel.Children.Add(new TextBlock
+                {
+                    Text = "Sin eventos · Pulsa + para añadir",
+                    Foreground = NativeUtil.B("#64748B"),
+                    FontSize = 11.5,
+                    Margin = new Thickness(2, 2, 0, 0)
+                });
+                return;
+            }
+
+            foreach (var ev in dayEvents.Take(4))
+            {
+                var captured = ev;
+                var row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var bar = new Border { Width = 3, Height = 16, CornerRadius = new CornerRadius(1.5), Background = NativeUtil.B("#FB923C"), HorizontalAlignment = HorizontalAlignment.Left };
+                Grid.SetColumn(bar, 0);
+
+                var tm = new TextBlock { Text = captured.Time, Foreground = NativeUtil.B("#94A3B8"), FontSize = 11.5, Margin = new Thickness(2, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(tm, 1);
+
+                var tl = new TextBlock { Text = captured.Title, Foreground = NativeUtil.B("#F1F5F9"), FontSize = 12, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(tl, 2);
+
+                var del = new TextBlock { Text = "✕", Foreground = NativeUtil.B("#64748B"), FontSize = 10, Cursor = Cursors.Hand, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                del.MouseLeftButtonUp += delegate
+                {
+                    _events.Remove(captured);
+                    SaveEvents();
+                    RenderWeek();
+                    RenderEvents();
+                    if (OnEventsChanged != null) OnEventsChanged();
+                };
+                Grid.SetColumn(del, 3);
+
+                row.Children.Add(bar);
+                row.Children.Add(tm);
+                row.Children.Add(tl);
+                row.Children.Add(del);
+                _eventsPanel.Children.Add(row);
+            }
+        }
+
+        private void LoadEvents()
+        {
+            _events.Clear();
+            try
+            {
+                if (File.Exists(_eventsFile))
+                {
+                    foreach (var line in File.ReadAllLines(_eventsFile))
+                    {
+                        var p = line.Split('|');
+                        if (p.Length >= 3) _events.Add(new CalEvent { DateKey = p[0], Time = p[1], Title = p[2] });
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SaveEvents()
+        {
+            try
+            {
+                var lines = _events.Select(delegate(CalEvent e) { return e.DateKey + "|" + e.Time + "|" + e.Title; }).ToArray();
+                File.WriteAllLines(_eventsFile, lines);
+            }
+            catch { }
+        }
+    }
+
+    // 3. NOW PLAYING WIDGET (BOTTOM-LEFT)
+    public class NowPlayingWindow : Window
+    {
+        private TextBlock _trackText;
+        private TextBlock _artistText;
+
+        public NowPlayingWindow()
+        {
+            Title = "ZenGlass Now Playing";
+            Width = 326;
+            SizeToContent = SizeToContent.Height;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = System.Windows.Media.Brushes.Transparent;
+            Topmost = false;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+
+            BuildUi();
+            var wa = SystemParameters.WorkArea;
+            Left = wa.Left + 18;
+            Top = wa.Bottom - 168;
+
+            SourceInitialized += delegate { NativeUtil.HideFromAltTab(this); };
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ButtonState == MouseButtonState.Pressed) { try { DragMove(); } catch { } }
+            };
+        }
+
+        private void BuildUi()
+        {
+            var card = NativeUtil.MakeLiquidGlassCard(18, new Thickness(16, 12, 16, 14));
+            var stack = new StackPanel();
+
+            // Header
+            var topRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var headL = new StackPanel { Orientation = Orientation.Horizontal };
+            headL.Children.Add(new TextBlock { Text = "♪", Foreground = NativeUtil.B("#93C5FD"), FontSize = 13, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+            headL.Children.Add(new TextBlock { Text = "Now Playing", Foreground = NativeUtil.B("#CBD5E1"), FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(headL, 0);
+            topRow.Children.Add(headL);
+
+            var hideBtn = new Button { Content = "×", Foreground = NativeUtil.B("#CBD5E1"), Background = NativeUtil.B("#1EFFFFFF"), BorderThickness = new Thickness(0), Width = 22, Height = 22, Cursor = Cursors.Hand };
+            hideBtn.Click += delegate { Hide(); };
+            Grid.SetColumn(hideBtn, 1);
+            topRow.Children.Add(hideBtn);
+            stack.Children.Add(topRow);
+
+            // Main row: Album art + Title/Artist + Controls
+            var mainGrid = new Grid();
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50) });
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var art = new Border
+            {
+                Width = 42, Height = 42, CornerRadius = new CornerRadius(10),
+                Background = new LinearGradientBrush(NativeUtil.C("#6366F1"), NativeUtil.C("#EC4899"), 135),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Child = new TextBlock { Text = "♫", Foreground = NativeUtil.B("#FFFFFF"), FontSize = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            };
+            Grid.SetColumn(art, 0);
+            mainGrid.Children.Add(art);
+
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 8, 0) };
+            _trackText = new TextBlock { Text = "Sin reproducción", Foreground = NativeUtil.B("#FFFFFF"), FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+            _artistText = new TextBlock { Text = "Listo para reproducir", Foreground = NativeUtil.B("#94A3B8"), FontSize = 11.2, TextTrimming = TextTrimming.CharacterEllipsis };
+            info.Children.Add(_trackText);
+            info.Children.Add(_artistText);
+            Grid.SetColumn(info, 1);
+            mainGrid.Children.Add(info);
+
+            var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var prev = MakeMediaBtn("⏮", false);
+            prev.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_MEDIA_PREV_TRACK); };
+            var play = MakeMediaBtn("⏯", true);
+            play.Margin = new Thickness(5, 0, 5, 0);
+            play.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_MEDIA_PLAY_PAUSE); };
+            var next = MakeMediaBtn("⏭", false);
+            next.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_MEDIA_NEXT_TRACK); };
+            controls.Children.Add(prev);
+            controls.Children.Add(play);
+            controls.Children.Add(next);
+            Grid.SetColumn(controls, 2);
+            mainGrid.Children.Add(controls);
+
+            stack.Children.Add(mainGrid);
+
+            // Volume bar row
+            var volRow = new Grid { Margin = new Thickness(0, 12, 0, 0) };
+            volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            volRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var muteB = MakeVolBtn("🔇");
+            muteB.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_VOLUME_MUTE); };
+            Grid.SetColumn(muteB, 0);
+
+            var volHint = new TextBlock { Text = "Volumen del sistema", Foreground = NativeUtil.B("#64748B"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) };
+            Grid.SetColumn(volHint, 1);
+
+            var volBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var vDown = MakeVolBtn("−");
+            vDown.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_VOLUME_DOWN); };
+            var vUp = MakeVolBtn("+");
+            vUp.Margin = new Thickness(4, 0, 0, 0);
+            vUp.Click += delegate { NativeUtil.SendKey(NativeUtil.VK_VOLUME_UP); };
+            volBtns.Children.Add(vDown);
+            volBtns.Children.Add(vUp);
+            Grid.SetColumn(volBtns, 2);
+
+            volRow.Children.Add(muteB);
+            volRow.Children.Add(volHint);
+            volRow.Children.Add(volBtns);
+            stack.Children.Add(volRow);
+
+            card.Child = stack;
+            Content = card;
+        }
+
+        private Button MakeMediaBtn(string txt, bool primary)
+        {
+            var b = new Button
+            {
+                Content = txt,
+                Width = primary ? 32 : 26,
+                Height = primary ? 32 : 26,
+                Foreground = primary ? NativeUtil.B("#0F172A") : NativeUtil.B("#E2E8F0"),
+                Background = primary ? NativeUtil.B("#FFFFFF") : NativeUtil.B("#1EFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = primary ? 13 : 11,
+                Cursor = Cursors.Hand
+            };
+            var tmpl = new ControlTemplate(typeof(Button));
+            var bf = new FrameworkElementFactory(typeof(Border));
+            bf.SetValue(Border.CornerRadiusProperty, new CornerRadius(primary ? 16 : 13));
+            bf.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            bf.AppendChild(cp);
+            tmpl.VisualTree = bf;
+            b.Template = tmpl;
+            return b;
+        }
+
+        private Button MakeVolBtn(string txt)
+        {
+            return new Button
+            {
+                Content = txt,
+                Width = 24, Height = 20,
+                Foreground = NativeUtil.B("#CBD5E1"),
+                Background = NativeUtil.B("#1FFFFFFF"),
+                BorderThickness = new Thickness(0),
+                FontSize = 11,
+                Cursor = Cursors.Hand
+            };
+        }
+
+        public void UpdateTrack(string track, string artist)
+        {
+            _trackText.Text = track;
+            _artistText.Text = artist;
+        }
+    }
+
+    public static class Program
+    {
+        private static Mutex _mutex;
+
+        [STAThread]
+        public static void Main()
+        {
+            bool createdNew;
+            _mutex = new Mutex(true, "ZenGlass_SingleInstance_Mutex", out createdNew);
+            if (!createdNew) return;
+
+            var app = new Application();
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+            app.Startup += delegate
+            {
+                var pill = new TopPillWindow();
+                var cal = new CalendarWidgetWindow();
+                var media = new NowPlayingWindow();
+
+                string wallStyleFile = @"C:\Users\zeus1\.gemini\antigravity\scratch\windows-tuning\wall\wall_style.txt";
+                pill.OnCycleWall = delegate
+                {
+                    int cur = 0;
+                    try { if (File.Exists(wallStyleFile)) int.TryParse(File.ReadAllText(wallStyleFile).Trim(), out cur); } catch { }
+                    try { File.WriteAllText(wallStyleFile, ((cur + 1) % 6).ToString()); } catch { }
+                };
+
+                var tray = new Forms.NotifyIcon();
+                tray.Icon = SystemIcons.Application;
+                tray.Text = "ZenGlass — Widgets Liquid Glass";
+                tray.Visible = true;
+                var menu = new Forms.ContextMenuStrip();
+                menu.Items.Add("Mostrar / Ocultar Píldora", null, delegate { app.Dispatcher.Invoke(delegate { if (pill.IsVisible) pill.Hide(); else pill.Show(); }); });
+                menu.Items.Add("Mostrar / Ocultar Calendario", null, delegate { app.Dispatcher.Invoke(delegate { if (cal.IsVisible) cal.Hide(); else cal.Show(); }); });
+                menu.Items.Add("Mostrar / Ocultar Now Playing", null, delegate { app.Dispatcher.Invoke(delegate { if (media.IsVisible) media.Hide(); else media.Show(); }); });
+                menu.Items.Add(new Forms.ToolStripSeparator());
+                menu.Items.Add("Salir", null, delegate { tray.Visible = false; tray.Dispose(); app.Dispatcher.Invoke(delegate { app.Shutdown(); }); });
+                tray.ContextMenuStrip = menu;
+
+                Action refreshAll = delegate
+                {
+                    string artist;
+                    string track = NativeUtil.DetectNowPlaying(out artist);
+                    bool playing = (track != "Sin reproducción");
+                    pill.UpdateDisplay(track, artist, cal.GetNextTodayEventSummary(), playing);
+                    media.UpdateTrack(track, artist);
+                };
+
+                cal.OnEventsChanged = refreshAll;
+                refreshAll();
+
+                var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+                timer.Tick += delegate { refreshAll(); };
+                timer.Start();
+
+                pill.Show();
+                cal.Show();
+                media.Show();
+            };
+
+            app.Run();
+        }
+    }
+}

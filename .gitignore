@@ -1,0 +1,21 @@
+# Excluded folders (personal backups, unused modules, wallpaper)
+backup/
+bar/
+ember-wallpaper/
+wall/
+
+# Compiled binaries
+*.exe
+*.pdb
+
+# Personal runtime state & logs
+*.log
+*.flag
+hud/hud_pos.txt
+hud/hud_tasks.txt
+hud/hud_theme.txt
+hud/hud_collapsed.txt
+launcher/launch_stats.txt
+snap/clip_pins.txt
+glass/calendar_events.txt
+restore.ps1
